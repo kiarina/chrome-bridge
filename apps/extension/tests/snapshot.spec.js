@@ -474,8 +474,11 @@ test("resolves exact drag endpoints and moves the virtual cursor", async ({
 
   expect(result.startText).toContain("Source card");
   expect(result.endText).toContain("Drop here");
-  expect(result.cursorLeft).toBe(`${result.points.end.x}px`);
-  expect(result.cursorTop).toBe(`${result.points.end.y}px`);
+  // Chromium rounds the serialized length ("283.328px" for 283.328125).
+  expect(result.cursorLeft).toMatch(/px$/);
+  expect(result.cursorTop).toMatch(/px$/);
+  expect(parseFloat(result.cursorLeft)).toBeCloseTo(result.points.end.x, 2);
+  expect(parseFloat(result.cursorTop)).toBeCloseTo(result.points.end.y, 2);
 });
 
 test("rejects a drag target outside the viewport after scrolling the source", async ({

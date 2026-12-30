@@ -6,6 +6,11 @@ server's (`chrome-bridge-mcp`).
 
 ## [Unreleased]
 
+### Changed
+
+- MCP tool results carry compact JSON text (no indentation), and the tool schemas no
+  longer include generated `title` fields, as `chrome-bridge-mcp` answers with `mcp` 2.4.
+
 ## [0.6.0] - 2026-10-15
 
 ### Changed

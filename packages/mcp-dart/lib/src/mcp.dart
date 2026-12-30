@@ -22,8 +22,6 @@ final Set<String> _wrapped = {
       t['name'] as String,
 };
 
-const _pretty = JsonEncoder.withIndent('  ');
-
 /// MCP over Streamable HTTP, stateless with JSON responses (as the Python
 /// server runs it): each POST is one JSON-RPC message.
 class McpEndpoint {
@@ -124,11 +122,9 @@ class McpEndpoint {
       }
       final value = r.value;
       final content = switch (value) {
-        final List list => [
-          for (final item in list) _text(_pretty.convert(item)),
-        ],
+        final List list => [for (final item in list) _text(jsonEncode(item))],
         final String s => [_text(s)],
-        _ => [_text(_pretty.convert(value))],
+        _ => [_text(jsonEncode(value))],
       };
       return {
         'content': content,
