@@ -306,6 +306,7 @@ Differences from the design above:
 
 ### Left for stage 3
 
+- CI at `133591807` ([run 52932137036](https://github.com/kiarina/chrome-bridge/actions/runs/52932137036)): Python 3.11 and 3.12 both failed the same SDK test `test_tab_id_and_set_target_are_sent_only_when_given` (missing top-level `generation` in plain `browser_click`); Extension/Dart passed, isolated Chrome E2E skipped in that run. The click fixture in `packages/sdk/tests/test_client.py` still always returns the recorded envelope even with `video_filename=None`; the adjacent `browser_wait_for` fixture returns the raw snapshot for that case. Candidate fixture correction, not a proven browser fault; preserve the actual SDK validation and verify plain/recorded results and SDK CI in the normal iteration. The subsequent docs-only run was queued when checked. This is separate from the headed Chrome checks above.
 - Raise the server and SDK to 0.7.0 with the SDK's `chrome-bridge-mcp` bound, then
   `validate_release.py`
 - By hand in branded Chrome with a window, with the unpacked extension (not done yet):
