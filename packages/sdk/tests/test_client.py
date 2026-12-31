@@ -224,13 +224,16 @@ def direct_api(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
                     "snapshot": '- status "Saved" [ref=s4e1]',
                     "browserId": "browser-1",
                 }
-                result = {
-                    "operation": snapshot,
-                    "recording": {
-                        **recording,
-                        "requestedFilename": arguments["video_filename"],
-                    },
-                }
+                if arguments["video_filename"] is None:
+                    result = snapshot
+                else:
+                    result = {
+                        "operation": snapshot,
+                        "recording": {
+                            **recording,
+                            "requestedFilename": arguments["video_filename"],
+                        },
+                    }
             elif method == "browser_press_key":
                 result = {
                     "pressed": True,
