@@ -45,6 +45,9 @@ class BrowserConnection {
   final _timedOut = <String, DateTime>{};
   int _namedTabRequests = 0;
 
+  /// Tabs that calls named, so closing one is no business of the shared target.
+  final namedTabs = <int>{};
+
   /// Whether the connected extension is at least this version.
   bool supports(int major, int minor, int patch) {
     final m = RegExp(

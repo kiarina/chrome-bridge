@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { fileURLToPath } from "node:url";
 
 import {
   connectMcp,
@@ -51,7 +52,11 @@ async function withClients(run, { args } = {}) {
       const client = await connectMcp(server.mcpUrl);
       clients.push(client);
       const call = toolCaller(client, transcript);
-      return async (name, args) => successful(await call(name, args));
+      return async (name, args) => {
+        const result = await call(name, args);
+        const value = successful(result);
+        return name === "browser_screenshot" ? result.content[0].data : value;
+      };
     };
     const shared = await connect();
     await waitFor(
@@ -85,7 +90,7 @@ async function withClients(run, { args } = {}) {
     expect(await active()).toEqual(activeBefore);
     expect(
       (await shared("browser_tabs")).filter((tab) => tab.targeted).map((tab) => tab.id),
-    ).toEqual([targetId]);
+    ).toEqual(targetId === null ? [] : [targetId]);
   } catch (error) {
     console.log("last calls", JSON.stringify(transcript.slice(-12)));
     throw error;
@@ -128,8 +133,7 @@ test("clients work in their own tabs at the same time", async () => {
         });
         expect(typed.url).toBe(user.page.url);
         await user.inTab("browser_press_key", { key: letter });
-        const image = await user.inTab("browser_screenshot");
-        expect(image).toBeUndefined(); // image content, no text
+        await user.inTab("browser_screenshot");
       }
       const { snapshot } = await user.inTab("browser_snapshot");
       expect(snapshot).toContain(`Key: ${letter}`);
@@ -156,6 +160,182 @@ test("clients work in their own tabs at the same time", async () => {
     await expect(
       a.inTab("browser_click", { element: "Update", ref: refFor(b.page, "Update") }),
     ).rejects.toThrow(/Stale aria-ref/);
+  });
+});
+
+test("every page tool acts in the tab it names", async () => {
+  await withClients(async ({ a, fixture, profile, shared, target }) => {
+    // The named tab and the target show the same page, apart from color and title.
+    const paint = (tabId, color) =>
+      profile.worker.evaluate(
+        ([id, value]) =>
+          chrome.scripting.executeScript({
+            target: { tabId: id },
+            world: "MAIN",
+            args: [value],
+            func: (v) => {
+              document.documentElement.style.background = v;
+              document.body.style.background = v;
+              console.log(`painted ${v}`);
+            },
+          }),
+        [tabId, color],
+      );
+    const cornerOf = (png) =>
+      profile.worker.evaluate(async (data) => {
+        const blob = await (await fetch(`data:image/png;base64,${data}`)).blob();
+        const bitmap = await createImageBitmap(blob);
+        const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+        context.drawImage(bitmap, 0, 0);
+        return [...context.getImageData(2, 2, 1, 1).data].slice(0, 3);
+      }, png);
+    await paint(a.tabId, "rgb(255, 0, 0)");
+    await paint(target.id, "rgb(0, 0, 255)");
+    expect(await cornerOf(await a.inTab("browser_screenshot"))).toEqual([255, 0, 0]);
+    expect(await cornerOf(await shared("browser_screenshot"))).toEqual([0, 0, 255]);
+    const logs = JSON.stringify(await a.inTab("browser_get_console_logs"));
+    expect(logs).toContain("painted rgb(255, 0, 0)");
+    expect(logs).not.toContain("painted rgb(0, 0, 255)");
+
+    const ref = (name) => refFor(a.page, name);
+    const text = async (name, args) => (await a.inTab(name, args)).snapshot;
+    expect(await text("browser_click", { element: "x", ref: ref("Update") })).toContain(
+      "Updated A",
+    );
+    expect(await text("browser_hover", { element: "x", ref: ref("Hover target") })).toContain(
+      "Hover: completed A",
+    );
+    expect(
+      await text("browser_type", { element: "x", ref: ref("Name"), text: "t", submit: true }),
+    ).toContain("Key: Enter");
+    expect(
+      await text("browser_select_option", {
+        element: "x",
+        ref: ref("Color"),
+        values: ["blue"],
+      }),
+    ).toContain("Selected: blue");
+    expect(
+      await text("browser_drag", {
+        startElement: "x",
+        startRef: ref("Movable card"),
+        endElement: "y",
+        endRef: ref("Drop zone"),
+      }),
+    ).toContain("Drop: completed A");
+    expect(
+      await text("browser_upload_file", {
+        element: "x",
+        ref: ref("Choose one file"),
+        paths: [fileURLToPath(import.meta.url)],
+      }),
+    ).toContain("Isolated fixture");
+    await a.inTab("browser_press_key", { key: "k" });
+    expect(await text("browser_wait_for", { text: "Key: k" })).toContain("Key: k");
+    const exported = await a.inTab("browser_download_file", {
+      element: "x",
+      ref: ref("Export report"),
+    });
+    expect(exported.snapshot).toMatchObject({ tabId: a.tabId });
+    expect(
+      await a.inTab("browser_record_video", { filename: "named.webm", duration: 0.5 }),
+    ).toMatchObject({ requestedFilename: "named.webm" });
+    await a.inTab("browser_navigate", { url: `${fixture.baseUrl}/b` });
+    expect((await a.inTab("browser_go_back")).url).toBe(a.page.url);
+    expect((await a.inTab("browser_go_forward")).url).toBe(`${fixture.baseUrl}/b`);
+
+    // None of it reached the target.
+    const { snapshot, url } = await shared("browser_snapshot");
+    expect(url).toBe(a.page.url);
+    for (const untouched of [
+      "Hover: ready",
+      "Key: ready",
+      "Selected: red",
+      "Drop: ready",
+    ]) {
+      expect(snapshot).toContain(untouched);
+    }
+    expect(snapshot).not.toContain("Updated A");
+  });
+});
+
+test("calls that name no tab keep the order they were sent in", async () => {
+  await withClients(async ({ shared, target }) => {
+    const order = [];
+    const sent = [
+      ["browser_wait", { time: 1 }],
+      ["browser_press_key", { key: "o" }],
+      ["browser_snapshot", {}],
+      ["browser_tab_close", { tab_id: target.id }],
+    ].map(async ([name, args], index) => {
+      await new Promise((resolve) => setTimeout(resolve, index * 60));
+      const value = await shared(name, args);
+      order.push(name);
+      return value;
+    });
+    const [, , page, closed] = await Promise.all(sent);
+    expect(page.snapshot).toContain("Key: o");
+    expect(closed.closed).toBe(true);
+    expect(order.at(-1)).toBe("browser_tab_close");
+    return { targetId: null };
+  });
+});
+
+test("a dialog answered twice at once is answered by the first", async () => {
+  await withClients(async ({ a, b, profile }) => {
+    const page = profile.context.pages().find((p) => p.url() === b.page.url);
+    await page.evaluate(() => {
+      document.querySelector("#confirm-download").href = "/download/delayed.csv";
+    });
+    const { dialog } = await b.inTab("browser_download_file", {
+      element: "Confirm export",
+      ref: refFor(b.page, "Confirm export"),
+    });
+    const answer = { dialog_ref: dialog.ref, action: "accept" };
+    const first = b.inTab("browser_dialog_respond", answer);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await expect(a.call("browser_dialog_respond", answer)).rejects.toThrow(
+      /Busy: browser dialog/,
+    );
+    expect((await first).download.suggestedFilename).toBe("delayed.csv");
+  });
+});
+
+test("a stuck page can be closed, and what callers gave up on never runs", async () => {
+  await withClients(async ({ a, b, dialogs, profile, shared, target }) => {
+    // The page's own alert, which no operation opened, blocks the page.
+    const block = (tabId) =>
+      profile.worker.evaluate(
+        (id) =>
+          chrome.scripting.executeScript({
+            target: { tabId: id },
+            world: "MAIN",
+            func: () => void setTimeout(() => globalThis.alert("blocked"), 100),
+          }),
+        tabId,
+      );
+    await block(b.tabId);
+    await block(target.id);
+    await waitFor(() => dialogs.length, (count) => count === 2, "alerts");
+
+    const closing = async () => {
+      const stuck = b.inTab("browser_press_key", { key: "s" }).catch((e) => e.message);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const started = Date.now();
+      await a.call("browser_tab_close", { tab_id: b.tabId });
+      expect(Date.now() - started).toBeLessThan(23_000);
+      expect(await stuck).toMatch(/Error executing tool browser_press_key/);
+    };
+    const givingUp = async () => {
+      await expect(shared("browser_snapshot")).rejects.toThrow(/timed out/);
+      await expect(shared("browser_press_key", { key: "z" })).rejects.toThrow(
+        /Busy: .* Nothing was sent/,
+      );
+    };
+    await Promise.all([closing(), givingUp()]);
+    await Promise.allSettled(dialogs.map((dialog) => dialog.dismiss()));
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect((await shared("browser_snapshot")).snapshot).toContain("Key: ready");
   });
 });
 

@@ -182,7 +182,7 @@ SHARED = "shared"
 
 def operation_lane(
     controller: BrowserController, method: str, values: Mapping[str, Any]
-) -> str | tuple[str | None, int] | None:
+) -> str | tuple[str, int] | None:
     """Which operations a call has to wait for.
 
     SHARED: the operations on the shared target, and an exclusive session.
@@ -201,4 +201,11 @@ def operation_lane(
     if not controller.supports_named_tabs(browser_id):
         # An older extension refuses a named tab at once, but closes one directly.
         return SHARED if method == "browser_tab_close" else None
+    if method == "browser_tab_close":
+        # A client that never names tabs keeps its order: its close waits for the
+        # operations it sent before, which are in the shared lane.
+        if not controller.is_named_tab(browser_id, tab_id):
+            return SHARED
+    else:
+        controller.note_named_tab(browser_id, tab_id)
     return controller.resolve_browser_id(browser_id), tab_id

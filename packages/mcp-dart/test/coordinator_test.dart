@@ -81,6 +81,14 @@ void main() {
       throwsA(isA<CoordinatorBusyError>()),
     );
     expect(await c.tabCall(2, () async => 'ran', timeout: short), 'ran');
+    // Closing a tab does not depend on what is stuck in it.
+    final close = c.tabCall(
+      1,
+      () async => 'closed',
+      timeout: short,
+      proceedWhenBusy: true,
+    );
+    expect(await close, 'closed');
     final next = c.tabCall(1, () async => 'next');
     gate.complete();
     await holder;

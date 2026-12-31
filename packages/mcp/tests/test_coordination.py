@@ -182,6 +182,9 @@ async def test_a_busy_tab_gives_up_and_leaves_the_queue_intact() -> None:
     with pytest.raises(CoordinatorBusyError, match="Nothing was sent"):
         async with coordinator.tab_call(1, 0.01):
             raise AssertionError("must not run")
+    # Closing a tab does not depend on what is stuck in it.
+    async with coordinator.tab_call(1, 0.01, proceed_when_busy=True):
+        pass
     assert coordinator.busy
     release.set()
     await holder

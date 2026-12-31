@@ -319,5 +319,17 @@ Future<T> runInLane<T>(
         : coordinator.unsharedCall(body);
   }
   final tab = (c.resolveBrowserId(browserId), tabId);
+  if (method == 'browser_tab_close') {
+    // A client that never names tabs keeps its order: its close waits for the
+    // operations it sent before, which are in the shared lane.
+    if (!c.isNamedTab(browserId, tabId)) return shared();
+    return coordinator.tabCall(
+      tab,
+      body,
+      timeout: timeout < tabWait ? timeout : tabWait,
+      proceedWhenBusy: true,
+    );
+  }
+  c.noteNamedTab(browserId, tabId);
   return coordinator.tabCall(tab, body, timeout: timeout);
 }

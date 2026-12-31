@@ -18,6 +18,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .bridge import (
+    TAB_WAIT_SECONDS,
     BrowserController,
     BrowserRegistry,
     ExtensionBusyError,
@@ -98,6 +99,10 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
             return coordinator.single_call(timeout)
         if lane is None:
             return coordinator.unshared_call()
+        if method == "browser_tab_close":
+            return coordinator.tab_call(
+                lane, min(timeout, TAB_WAIT_SECONDS), proceed_when_busy=True
+            )
         return coordinator.tab_call(lane, timeout)
 
     def tool(*, name: str) -> Any:

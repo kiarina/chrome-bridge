@@ -70,6 +70,8 @@ class BrowserConnection:
         self._timed_out: dict[str, float] = {}
         self._send_lock = asyncio.Lock()
         self._named_tab_requests = 0
+        # Tabs that calls named, so closing one is no business of the shared target.
+        self.named_tabs: set[int] = set()
 
     def supports(self, *version: int) -> bool:
         """Whether the connected extension is at least this version."""
@@ -334,6 +336,12 @@ class BrowserController:
     def resolve_browser_id(self, browser_id: str | None) -> str:
         return self._connection(browser_id).browser_id
 
+    def note_named_tab(self, browser_id: str | None, tab_id: int) -> None:
+        self._connection(browser_id).named_tabs.add(tab_id)
+
+    def is_named_tab(self, browser_id: str | None, tab_id: int) -> bool:
+        return tab_id in self._connection(browser_id).named_tabs
+
     def supports_named_tabs(self, browser_id: str | None) -> bool:
         """Whether the browser's extension runs operations on named tabs."""
         try:
@@ -444,6 +452,12 @@ class BrowserController:
         result = await connection.request("tabs.list", {})
         if not isinstance(result, list):
             raise ExtensionCommandError("tabs.list returned an invalid response")
+        connection.named_tabs &= {
+            tab_id
+            for tab in result
+            if isinstance(tab, dict)
+            for tab_id in (tab.get("id"), *tab.get("previousIds", ()))
+        }
         return [self._with_browser_id(tab, connection) for tab in result]
 
     async def open_tab(
@@ -466,6 +480,8 @@ class BrowserController:
         )
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.open returned an invalid response")
+        if not set_target and isinstance(result.get("id"), int):
+            connection.named_tabs.add(result["id"])
         return self._with_browser_id(result, connection)
 
     async def close_tab(

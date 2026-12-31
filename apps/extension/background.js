@@ -399,7 +399,7 @@ function nextSnapshotGeneration() {
 //   named     whether the command named the tab; otherwise it is the shared
 //             target, and the operation fails when the target changes
 //   deadline  until when it may wait for something another operation uses
-async function sharedPage({ ensureTarget = false } = {}) {
+async function sharedPage({ ensureTarget, deadline }) {
   if (ensureTarget) await ensureNavigationTarget();
   const tabId = await getTargetTabId();
   if (tabId === null) {
@@ -407,7 +407,7 @@ async function sharedPage({ ensureTarget = false } = {}) {
       "Target tab is not selected. Call browser_tab_select with a tab ID first.",
     );
   }
-  return { tabId, named: false, deadline: Date.now() + TAB_WAIT_MS };
+  return { tabId, named: false, deadline };
 }
 
 async function namedPage(namedTabId) {
@@ -434,12 +434,14 @@ async function runPageOperation(
   if (params.tabId !== undefined) {
     return runInTab(await namedPage(params.tabId), operation);
   }
-  const release = await sharedLane.acquire("the target tab");
+  // One limit for both queues: an operation its caller gave up on must not run.
+  const deadline = Date.now() + TAB_WAIT_MS;
+  const release = await sharedLane.acquire("the target tab", deadline);
   try {
     // With no target (an extension reload clears it) the dialog left behind
     // still has to be answered or recovered first.
     if ((await sharedDialogTabId()) !== null) throw new DialogOpenError();
-    return await runInTab(await sharedPage({ ensureTarget }), operation);
+    return await runInTab(await sharedPage({ ensureTarget, deadline }), operation);
   } finally {
     release();
   }
@@ -895,6 +897,9 @@ async function respondToBrowserDialog(params) {
     : undefined;
   if (!held) throw new Error(`Stale browser dialog ref: ${params.dialogRef}`);
   if (held.terminalError) throw held.terminalError;
+  if (held.responding) {
+    throw new BusyError(`browser dialog ${params.dialogRef}`);
+  }
   if (!held.state.dialog.actions.includes(params.action)) {
     throw new Error(
       `${params.action} is not valid for a ${held.state.dialog.type} dialog`,

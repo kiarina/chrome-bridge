@@ -199,7 +199,7 @@ Opens a new tab. If no target exists, the new tab becomes the target, unless `se
 
 ### `browser_tab_close`
 
-Closes a tab by an ID obtained from `browser_tabs`. If it is the target, the target is also cleared. An operation running in the tab gets up to 10 seconds to finish first.
+Closes a tab by an ID obtained from `browser_tabs`. If it is the target, the target is also cleared. An operation running in the tab gets at least 10 and at most 20 seconds to finish first. A tab that no call named with `tab_id` is closed in turn with the operations on the shared target.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |

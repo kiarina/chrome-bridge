@@ -31,8 +31,8 @@ coordinator decides which calls may overlap:
 
 | Lane | Calls | Waits for |
 | --- | --- | --- |
-| Shared | Page tools without `tab_id`, `browser_tab_select`, and `browser_tab_open` / `browser_tab_activate` that may set the target | One process-wide FIFO, and an exclusive session |
-| Tab | Page tools with `tab_id`, `browser_tab_close`, `browser_tab_activate(set_target=false)` | Earlier calls in that tab of that browser |
+| Shared | Page tools without `tab_id`, `browser_tab_select`, `browser_tab_close` of any other tab, and `browser_tab_open` / `browser_tab_activate` that may set the target | One process-wide FIFO, and an exclusive session |
+| Tab | Page tools with `tab_id`, `browser_tab_activate(set_target=false)`, and `browser_tab_close` of a tab that calls name | Earlier calls in that tab of that browser |
 | None | `browser_instances`, `browser_tabs`, `browser_tab_open(set_target=false)` | Nothing |
 
 The shared lane is global because the target is shared extension state: ordinary calls hold
@@ -41,6 +41,12 @@ by an LLM deciding which snapshot ref to use. A named tab needs no such protecti
 calls run beside the shared lane and beside a session. The choice between a target per
 client and a `tab_id` per call fell on the latter because MCP is served statelessly: there
 is no client identity to hang a target on, and one embedding app may serve several agents.
+
+`browser_tab_close` always has a tab ID, so the ID does not tell whether the client works
+with named tabs. The server remembers per connection which tabs calls have named. Closing
+one of those must not wait for a session or for other clients. Closing any other waits its
+turn, because a client may send it together with operations on the shared target and expects
+their order.
 
 The server does not know which tab is the target, so it cannot order a shared call and a
 named call in the same tab. The extension does: every operation enters the queue of its tab

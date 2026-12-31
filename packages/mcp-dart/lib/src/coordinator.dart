@@ -233,11 +233,13 @@ class OperationCoordinator {
     }
   }
 
-  /// Runs [body] in its own [tab], after the earlier calls in that tab.
+  /// Runs [body] in its own [tab], after the earlier calls in that tab. When
+  /// they take too long it gives up, or with [proceedWhenBusy] runs anyway.
   Future<T> tabCall<T>(
     Object tab,
     Future<T> Function() body, {
     Duration timeout = const Duration(seconds: 30),
+    bool proceedWhenBusy = false,
   }) => unsharedCall(() async {
     // The tab's queue exists while a call runs in it, and holds the waiters.
     final queue = _tabs[tab];
@@ -251,6 +253,7 @@ class OperationCoordinator {
       } on TimeoutException {
         // Not in the queue any more: its turn came as the time ran out.
         if (queue.remove(turn)) {
+          if (proceedWhenBusy) return body();
           throw const CoordinatorBusyError(
             'The tab is in use by another operation. Nothing was sent; '
             'try again later.',

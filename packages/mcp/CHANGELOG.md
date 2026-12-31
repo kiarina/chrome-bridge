@@ -19,8 +19,8 @@ here. The format is based on
 ### Changed
 
 - An exclusive session holds the shared target instead of the whole browser. Calls that
-  name a tab, `browser_instances`, `browser_tabs` and `browser_tab_close` no longer wait
-  for it.
+  name a tab, `browser_instances`, `browser_tabs`, and closing a tab that calls name no
+  longer wait for it.
 - An unknown Direct API method or an invalid argument is reported without waiting for a
   turn.
 

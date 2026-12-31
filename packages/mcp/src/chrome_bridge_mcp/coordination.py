@@ -248,26 +248,35 @@ class OperationCoordinator:
 
     @asynccontextmanager
     async def tab_call(
-        self, tab: Hashable, timeout_seconds: float = 30
+        self,
+        tab: Hashable,
+        timeout_seconds: float = 30,
+        *,
+        proceed_when_busy: bool = False,
     ) -> AsyncIterator[None]:
-        """Run a call in its own tab, after the earlier calls in that tab."""
+        """Run a call in its own tab, after the earlier calls in that tab.
+
+        When they take too long it gives up, or with proceed_when_busy runs anyway.
+        """
         async with self.unshared_call():
             entry = self._tab_locks.setdefault(tab, _TabLock())
             entry.users += 1
+            acquired = False
             try:
                 try:
                     async with asyncio.timeout(timeout_seconds):
                         await entry.lock.acquire()
+                    acquired = True
                 except TimeoutError as error:
-                    raise CoordinatorBusyError(
-                        "The tab is in use by another operation. Nothing was sent; "
-                        "try again later."
-                    ) from error
-                try:
-                    yield
-                finally:
-                    entry.lock.release()
+                    if not proceed_when_busy:
+                        raise CoordinatorBusyError(
+                            "The tab is in use by another operation. Nothing was "
+                            "sent; try again later."
+                        ) from error
+                yield
             finally:
+                if acquired:
+                    entry.lock.release()
                 entry.users -= 1
                 if entry.users == 0:
                     self._tab_locks.pop(tab, None)

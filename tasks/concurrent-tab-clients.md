@@ -281,8 +281,9 @@ Differences from the design above:
 
 - `browser_dialog_respond` also takes `tab_id`. The ref alone still finds the dialog, but
   without `tab_id` the call waits for the shared target like any other
-- `browser_tab_close` names its tab, so it no longer waits for an exclusive session. If an
-  operation still runs after 10 seconds, the tab is closed anyway
+- `browser_tab_close` of a tab that calls name does not wait for an exclusive session, and
+  closes the tab even when an operation is stuck in it. Closing any other tab keeps its
+  place in the shared order, as today
 - `browser_instances` and `browser_tabs` no longer wait for anything
 - A tab that Chrome discarded, and maybe gave a new ID, stays the same tab (agent,
   2026-12-31): earlier IDs keep naming it, results tell the current one, and its page is

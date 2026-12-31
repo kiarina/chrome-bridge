@@ -34,6 +34,12 @@ class BrowserController {
   String resolveBrowserId(String? browserId) =>
       _connection(browserId).browserId;
 
+  void noteNamedTab(String? browserId, int tabId) =>
+      _connection(browserId).namedTabs.add(tabId);
+
+  bool isNamedTab(String? browserId, int tabId) =>
+      _connection(browserId).namedTabs.contains(tabId);
+
   /// Whether the browser's extension runs operations on named tabs.
   bool supportsNamedTabs(String? browserId) {
     try {
@@ -149,6 +155,12 @@ class BrowserController {
         'tabs.list returned an invalid response',
       );
     }
+    c.namedTabs.retainAll({
+      for (final tab in result.whereType<Map>()) ...[
+        tab['id'],
+        ...tab['previousIds'] as List? ?? const [],
+      ],
+    });
     return [for (final tab in result) _withBrowserId(_json(tab), c)];
   }
 
@@ -169,6 +181,9 @@ class BrowserController {
       'active': active,
       ..._targetParams(c, setTarget),
     });
+    if (!setTarget && result is Map && result['id'] is int) {
+      c.namedTabs.add(result['id'] as int);
+    }
     return _tabResult('tabs.open', result, c);
   }
 

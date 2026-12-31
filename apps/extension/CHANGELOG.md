@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- An operation that waited behind a stuck one no longer runs after its caller gave up. It
+  fails after 10 seconds with nothing sent.
+- A second answer to a browser dialog that is being answered no longer breaks the first.
 - When the server is restarted while an operation runs, its answer is no longer sent to the
   new server. The new server did not know it and closed the connection, which failed the
   operations started since.

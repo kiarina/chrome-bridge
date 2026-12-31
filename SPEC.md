@@ -67,16 +67,22 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
   calls.
 - An operation that waits for its tab too long fails as busy with nothing sent: after the
   server's operation wait (30 seconds by default) behind another named call, or after 10
-  seconds in the extension. The server allows those 10 seconds on top of the command
+  seconds in the extension. The same 10 seconds cover waiting for the shared target there,
+  so an operation that its caller gave up on while it waited never runs. The server allows those 10 seconds on top of the command
   timeout whenever an operation may have to wait there.
 - One recording runs at a time per browser. A second one waits within the same 10 seconds;
   the other tabs stay usable.
 - An exclusive session holds the shared target only. It stops operations without `tab_id`
   and `browser_tab_select`, not named ones, `browser_instances`, `browser_tabs`,
-  `browser_tab_open` with `set_target=false`, or `browser_tab_close`. Named calls inside
-  the session also wait only for their tab.
-- `browser_tab_close` waits for the operation running in its tab for up to 10 seconds, then
-  closes it anyway. An open browser dialog does not delay it.
+  `browser_tab_open` with `set_target=false`, or closing a tab in use by name. Named calls
+  inside the session also wait only for their tab.
+- `browser_tab_close` of a tab that a call named, or that was opened with
+  `set_target=false`, waits only for the operations in that tab: up to 10 seconds in the
+  server and 10 in the extension, then it closes the tab anyway. Closing any other tab
+  takes its turn with the operations on the shared target, so a client that never names a
+  tab keeps the order of its calls. An open browser dialog does not delay either.
+- A dialog that is being answered refuses a second answer as busy, and the first one keeps
+  its result.
 - Chrome may give a tab a new ID, for example when it discards a background tab to save
   memory. The tab stays the same tab: its earlier IDs name it until it is closed, in every
   tool that takes a `tab_id`, and the shared target moves along. After it is closed every
