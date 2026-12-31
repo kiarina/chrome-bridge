@@ -106,6 +106,24 @@ Because Playwright stores accepted downloads under UUID filenames, the
 ephemeral artifact substitutes only the returned relative filename conversion; the
 production conversion has cross-platform unit coverage and remains unchanged.
 
+### Chrome with a window
+
+`windowed-check.mjs` checks named tabs in a branded Chrome with a window, without Playwright.
+It uses a temporary profile, a random port, and a temporary Downloads folder, and loads the
+extension over Chrome's debugging pipe, because branded Chrome ignores `--load-extension`.
+It opens a window for about two minutes. Run it on macOS and on Windows before a release that
+changes the extension:
+
+```bash
+node apps/extension/e2e/windowed-check.mjs
+SERVER=dart node apps/extension/e2e/windowed-check.mjs
+OLD_EXTENSION=/path/to/unpacked-previous-release node apps/extension/e2e/windowed-check.mjs
+```
+
+The last form updates from the previous release while a dialog is open. `EXTENSION` runs
+another build for comparison, `ONLY` selects steps, and `MARK_WAIT=1` waits 5 minutes for the
+title marks to go.
+
 `scripts/validate_static.py` checks manifest references, matching extension versions,
 matching server/SDK versions, an SDK server requirement that admits that version, protocol v1/v2 JSON Schemas, and the command catalog. The
 GitHub Actions [CI workflow](../../.github/workflows/ci.yml) runs the same gates on Python

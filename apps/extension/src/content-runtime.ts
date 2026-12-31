@@ -18,6 +18,7 @@ import {
   waitForStableDOM,
 } from "./interaction";
 import { resizePng } from "./image";
+import { setRepaint } from "./repaint";
 import {
   type AgentUiState,
   claimAgentUiRuntime,
@@ -43,6 +44,7 @@ type ContentMessage = {
   state?: AgentUiState;
   durationMs?: number;
   pressed?: boolean;
+  active?: boolean;
   text?: string;
   waitState?: WaitForAriaTextState;
   timeoutMs?: number;
@@ -249,6 +251,11 @@ if (!(globalThis as Record<string, unknown>)[RUNTIME_MARKER]) {
               error: error instanceof Error ? error.message : String(error),
             }),
         );
+        return true;
+      }
+      if (message?.type === "chrome-bridge.repaint") {
+        setRepaint(message.active === true);
+        sendResponse({ ok: true });
         return true;
       }
       if (message?.type === "chrome-bridge.image.resize") {

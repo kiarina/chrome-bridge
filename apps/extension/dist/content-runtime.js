@@ -1710,6 +1710,34 @@
     }
   }
 
+  // src/repaint.ts
+  var HOST_ID = "chrome-bridge-repaint";
+  var MAX_REPAINT_MS = 15e3;
+  var stop;
+  function setRepaint(active) {
+    stop?.();
+    stop = void 0;
+    if (!active) return;
+    const host = document.createElement("div");
+    host.id = HOST_ID;
+    host.setAttribute("aria-hidden", "true");
+    const pixel = document.createElement("div");
+    pixel.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;background:rgba(0,0,0,0.01);pointer-events:none;z-index:2147483647";
+    host.attachShadow({ mode: "closed" }).append(pixel);
+    document.documentElement.append(host);
+    let on = false;
+    const timer = window.setInterval(() => {
+      on = !on;
+      pixel.style.opacity = on ? "0.5" : "1";
+    }, 50);
+    const limit = window.setTimeout(() => setRepaint(false), MAX_REPAINT_MS);
+    stop = () => {
+      window.clearInterval(timer);
+      window.clearTimeout(limit);
+      host.remove();
+    };
+  }
+
   // src/agent-ui.ts
   var LEGACY_INDICATOR_HOST_ID = "chrome-bridge-agent-indicator";
   var TITLE_PREFIXES = {
@@ -2072,6 +2100,11 @@
               error: error instanceof Error ? error.message : String(error)
             })
           );
+          return true;
+        }
+        if (message?.type === "chrome-bridge.repaint") {
+          setRepaint(message.active === true);
+          sendResponse({ ok: true });
           return true;
         }
         if (message?.type === "chrome-bridge.image.resize") {

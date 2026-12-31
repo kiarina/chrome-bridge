@@ -227,6 +227,12 @@ proof of downscaling. The server validates base64 and the PNG signature, then co
 to MCP image content. Capture omits a document-coordinate clip and explicitly disables
 capture beyond the viewport, so a scrolled target stays at its current visual viewport.
 
+Chrome answers a capture with the next frame it draws, and a still page in a background tab
+or a minimized window may not draw one. While a screenshot is taken, the content runtime
+therefore keeps one almost transparent pixel changing, in a closed shadow root that it
+removes afterwards. `Page.captureScreenshot` with `fromSurface: false` is refused, and focus
+emulation or a screencast did not help (Chrome 159 on Windows).
+
 Console logs have no persistent global collector. Only during a tool call, attach to the same page `targetId` and call `Runtime.enable`; receive for 100 ms the buffered `Runtime.consoleAPICalled` and `Runtime.exceptionThrown` events Chrome replays for the current document, strictly filter by source target ID, and cap at 100. This contract returns current-document entries retained by Chrome Runtime and does not guarantee independent history across calls. Screenshot and console both detach in `finally` and never auto-activate the target.
 
 Drag resolves current start/end refs inside the content runtime. Only the start is scrolled to center; the start requires a clickable hit-test and the end a visible point in the viewport. Attach to page `targetId` with focus emulation, send move/press at start, five movement steps to end, and release. Attempt release even if movement fails, then detach through common `finally`. Ordinary HTML5 drag produces native drag/drop events from this mouse sequence, so do not layer synthetic DOM events or `Input.dispatchDragEvent`. On completion, move the cursor to the end and return a new snapshot after DOM stabilization.

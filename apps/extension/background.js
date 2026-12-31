@@ -2213,6 +2213,7 @@ async function screenshotTarget(page) {
   const tab = await waitForContentRuntimeTab(page.tabId);
   await requirePage(page);
   await ensureContentRuntime(tab.id);
+  await sendContentMessage(tab.id, { type: "chrome-bridge.repaint", active: true });
   const captured = await runWithDebugger(
     tab.id,
     async (debuggee) => {
@@ -2244,6 +2245,11 @@ async function screenshotTarget(page) {
       return { data: result.data, output };
     },
     false,
+  ).finally(() =>
+    sendContentMessage(tab.id, {
+      type: "chrome-bridge.repaint",
+      active: false,
+    }).catch(() => {}),
   );
   const response = await sendContentMessage(tab.id, {
     type: "chrome-bridge.image.resize",
