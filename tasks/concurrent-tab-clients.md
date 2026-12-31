@@ -285,6 +285,25 @@ Differences from the design above:
   operation still runs after 10 seconds, the tab is closed anyway
 - `browser_instances` and `browser_tabs` no longer wait for anything
 
+### Checked (2026-12-31)
+
+- E2E 17 of 17 with the Python and with the Dart server. Turning the lanes into one, or
+  removing them, makes the new tests fail
+- Conformance: 124 steps, equal. The released server with this extension, and this server
+  with the released 0.6.0 extension, pass the existing E2E specs
+- Chromium without Playwright attached to the pages, three clients in three tabs (type,
+  key, screenshot, drag): 9.9 s at once, 29.9 s one after another, nothing mixed. Chrome's
+  background throttling was turned off for this; with it on, see
+  `tasks/background-tab-stalls.md`
+
+### Known limits
+
+- Chrome gives a tab a new ID when it discards it to save memory. A named tab, and the
+  shared target, are then reported as closed. Following `chrome.tabs.onReplaced` would keep
+  them; not decided
+- An operation that timed out for its caller may still finish later, as before. While it
+  runs, its tab is busy
+
 ### Left for stage 3
 
 - Raise the server and SDK to 0.7.0 with the SDK's `chrome-bridge-mcp` bound, then

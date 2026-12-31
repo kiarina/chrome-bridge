@@ -24,6 +24,14 @@
   the Python server (8 of 9 passed); the immediate rerun passed 9 of 9, and the Dart server passed 9 of 9. The failure message
   was not kept (the Dart run overwrote `test-results/`)
 
+## Seen on 2026-12-31
+
+- Baseline of the released 0.6.0 extension and servers, Playwright 1.66.1, on a machine
+  under heavy load from other work. `multiple-profiles.spec.js:264` failed in 1 of 7 runs
+  (recorded navigation, "Not attached to an active page"), `dialog-probe.spec.js:195` in 2
+  of 11. Nothing else failed
+- With named tabs (extension 0.7.0, unreleased): all 17 tests passed once with each server
+
 ## Next
 
 - From `last calls` and the server/worker logs of a failing run, find the timed-out click
