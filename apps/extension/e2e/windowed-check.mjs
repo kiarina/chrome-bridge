@@ -7,6 +7,7 @@
 //     CHROME=<executable>  SERVER=python|dart
 //     OLD_EXTENSION=<unpacked 0.6.0>: update from it while a dialog is open
 //     EXTENSION=<unpacked>: another build; one before 0.7 runs the first step only
+//     MANUAL=<seconds>: a person types in the front tab while two agents work
 //     ONLY=<regular expression over step names>  MARK_WAIT=1 (waits 5 minutes)
 import { spawn } from "node:child_process";
 import {
@@ -331,6 +332,35 @@ try {
       return detail;
     };
     const [a, b] = await Promise.all([user(one, "/a"), user(two, "/b")]);
+
+    if (process.env.MANUAL) {
+      const seconds = Number(process.env.MANUAL);
+      console.log(
+        `Type in the window for ${seconds} seconds; two agents work behind it.`,
+      );
+      const end = Date.now() + seconds * 1_000;
+      const failures = [];
+      const work = async (u, letter) => {
+        let rounds = 0;
+        for (; Date.now() < end; rounds += 1) {
+          try {
+            await type(u, letter, 1);
+            await drag(u);
+            await click(u, "Update");
+          } catch (error) {
+            failures.push(error.message);
+          }
+        }
+        return rounds;
+      };
+      const rounds = await Promise.all([work(a, "x"), work(b, "y")]);
+      const seen = await front.evaluate(
+        "({...seen,name:document.querySelector('input[aria-label=Name]').value})",
+      );
+      console.log(JSON.stringify({ rounds, failures, seen }));
+      await front.detach();
+      return;
+    }
 
     await step(
       "two background tabs at once, keys going to the front tab",

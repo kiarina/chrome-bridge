@@ -328,19 +328,66 @@ Differences from the design above:
 - Tabs that share a process through `window.open` stop together during a dialog. Chrome
   decides this, and the extension cannot see it in advance
 
+### Checked in branded Chrome with a window (2026-12-31)
+
+Chrome 159 on macOS and on Windows 11, temporary profiles, extension at `f2d8f35`, each with
+the Python and the Dart server: every step of `windowed-check.mjs` passes. That covers two
+background tabs at work while keys go to the front tab, drags in two tabs, downloads,
+recordings, a dialog, the marks and the popup, DevTools on one tab, and a minimized window.
+The front tab stays in front and keeps its focus and every key.
+
+- Updating from the released 0.6.0 while a dialog is open recovers after the answer. The
+  update was a reload of the unpacked extension, not one by the Store
+- The marks go after 5 minutes (macOS)
+- Chrome's "is debugging this browser" bar moves the page by about 55 pixels when it first
+  appears. It did not flicker between operations
+- A type or a key press in a background tab takes about 2 seconds, against 1.3 with
+  Playwright: Chrome slows the timers of background tabs. Nothing timed out
+- On Windows, screenshots of still background pages often stayed unanswered, with 0.6.0 too.
+  Fixed; all 30 captures of the check after it were answered, some after 1 to 4 seconds
+- On Windows, a recording of a background tab gets only 1 to 6 frames per second, with 0.6.0
+  too. Left: Chrome draws hidden pages rarely there
+- The E2E specs pass again on both servers (25 of 25). The released 0.6.0 extension with both
+  new servers, and the released server with the new extension, pass the existing specs
+
 ### Left for stage 3
 
-- Raise the server and SDK to 0.7.0 with the SDK's `chrome-bridge-mcp` bound, then
-  `validate_release.py`
-- By hand in branded Chrome with a window, with the unpacked extension (not done yet):
-  - Type, click, and take screenshots in two background tabs from two clients while the
-    person types in a third: nothing is lost, nothing comes to the front
-  - Drag in two tabs at once, and drag in one while typing in the other
-  - Downloads in two tabs at once, also from one site (Chrome may ask about multiple
-    downloads)
-  - A confirm dialog in one tab while the other works, then answer it
-  - The "is debugging this browser" bar: does it flicker or move the page?
-  - The `◉` mark on both tabs, the popup's list, and the marks gone after 5 minutes
-  - The same with DevTools open on one tab
-  - Update from the Store's 0.6.0 while a dialog is open: it can still be recovered
-- Windows
+#### By a person, about 5 minutes
+
+Only a person can judge typing, above all with an input method, while agents work. In a
+checkout with `npm ci` and `uv sync` done:
+
+```bash
+MANUAL=120 node apps/extension/e2e/windowed-check.mjs
+```
+
+A Chrome window opens with a form in front. For 2 minutes:
+
+1. Type in "Name", also with the Japanese input method. No character may be lost, no
+   conversion may end by itself, and the cursor may not leave the field
+2. Scroll, and answer some of the questions with the mouse. The pointer may not move by itself
+3. Work in another application for a while. Chrome may not come to the front
+4. Open the background tabs once: a second pointer moves, and the title begins with `◉` or `●`
+
+At the end the terminal prints what the front page received. `failures` should be empty,
+except for moments when a background tab was used by hand.
+
+#### After kiarina's go-ahead, in this order
+
+1. Raise the root, server and SDK to 0.7.0 with the SDK's bound `>=0.7,<0.8`, and the Dart
+   package. Date the four changelogs. Run the validation of `release.md`, commit, wait for CI
+2. In the Store's developer dashboard, save (not submit) the new `debugger`, `storage` and
+   `tabs` justifications from `docs/concepts/chrome-web-store.md`. Permissions stay the same
+3. Push the tag `v0.7.0`. The workflow publishes the GitHub Release, then PyPI, then submits
+   the extension; approval publishes it without another step
+4. Create `waiting/chrome-web-store-v0.7.0-review.md`. After approval, confirm 0.7.0 in the
+   everyday Chrome
+5. Release the applications that pin the SDK to 0.6, and use `tab_id` in the embedding app
+   (stage 4). The new servers refuse `tab_id` until the extension is updated, so stage 4
+   needs its fallback
+
+Taking it back: before the tag, nothing is public. During the review, the submission can be
+cancelled in the dashboard. After that neither the Store nor PyPI goes back to an older
+version: publish a fixed 0.7.1. Until it is approved, clients that never use `tab_id` are
+the ones to watch, and the verified 0.6.0 ZIP can be loaded unpacked instead of the Store
+copy.

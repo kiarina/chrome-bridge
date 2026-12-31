@@ -122,7 +122,8 @@ OLD_EXTENSION=/path/to/unpacked-previous-release node apps/extension/e2e/windowe
 
 The last form updates from the previous release while a dialog is open. `EXTENSION` runs
 another build for comparison, `ONLY` selects steps, and `MARK_WAIT=1` waits 5 minutes for the
-title marks to go.
+title marks to go. `MANUAL=120` lets a person type in the window for 2 minutes while two
+agents work in the background tabs, and prints what the front page received.
 
 `scripts/validate_static.py` checks manifest references, matching extension versions,
 matching server/SDK versions, an SDK server requirement that admits that version, protocol v1/v2 JSON Schemas, and the command catalog. The

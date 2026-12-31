@@ -21,10 +21,15 @@ So Chrome's lower priority for background tabs, together with a starved CPU, is 
 It is not new with named tabs. After such a timeout the stuck operation keeps its tab:
 with named tabs, the next call there fails as busy with nothing sent.
 
+## Without the load (2026-12-31)
+
+Branded Chrome 159 with a window, on idle machines: a type or a key press in a background tab
+takes about 2 seconds and never timed out, on macOS and Windows, also with the window
+minimized. Screenshots that Chrome left unanswered on Windows had another cause, a page that
+does not change, and are fixed.
+
 ## Next
 
-- Measure without the heavy load, and in an everyday Chrome with a window: does it happen
-  at all, and how slow are background tabs?
 - Find the step that waits (debugger attach, `Page.captureScreenshot`, or the content
   runtime's timers after focus emulation ends)
 - Consider keeping focus emulation on until the operation's DOM wait and snapshot end, or
