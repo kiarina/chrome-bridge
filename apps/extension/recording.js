@@ -1,4 +1,5 @@
 import { boundCapture, openDebuggerSession } from "./debugger-session.js";
+import { Lane } from "./lanes.js";
 import { fitWithinMediaBounds } from "./media-sizing.js";
 
 const MESSAGE_TARGET = "chrome-bridge-recording-offscreen";
@@ -11,6 +12,19 @@ const DOWNLOAD_PREFIX = "chrome-bridge/";
 const MIN_DURATION_SECONDS = 0.5;
 const MAX_DURATION_SECONDS = 10;
 const MAX_FILENAME_BYTES = 200;
+
+// There is one offscreen encoder, so one recording at a time in the browser. A
+// recording holds it to its end, also while a browser dialog suspends it.
+const recorderLane = new Lane();
+
+async function withRecorder(deadline, record) {
+  const release = await recorderLane.acquire("the video recorder", deadline);
+  try {
+    return await record();
+  } finally {
+    release();
+  }
+}
 
 function wait(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -409,7 +423,11 @@ async function createTargetRecorder({ tabId, filename, session: suppliedSession 
   }
 }
 
-export async function recordTargetVideo({ tabId, filename, duration }) {
+export async function recordTargetVideo({ deadline, ...recording }) {
+  return withRecorder(deadline, () => recordVideo(recording));
+}
+
+async function recordVideo({ tabId, filename, duration }) {
   const durationSeconds = validateRecordingDuration(duration);
   let recorder;
   try {
@@ -421,7 +439,11 @@ export async function recordTargetVideo({ tabId, filename, duration }) {
   }
 }
 
-export async function recordTargetOperation({
+export async function recordTargetOperation({ deadline, ...recording }) {
+  return withRecorder(deadline, () => recordOperation(recording));
+}
+
+async function recordOperation({
   tabId,
   filename,
   operation,

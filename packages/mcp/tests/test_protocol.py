@@ -194,3 +194,64 @@ def test_extension_response_envelopes_accept_valid_messages(message: object) -> 
 def test_extension_response_envelopes_reject_invalid_messages(message: object) -> None:
     with pytest.raises(ProtocolValidationError):
         validate_extension_runtime_message(message)
+
+
+PAGE_PARAMS: dict[str, dict[str, object]] = {
+    "page.snapshot": {},
+    "page.screenshot": {},
+    "page.getConsoleLogs": {},
+    "page.goBack": {},
+    "page.goForward": {},
+    "page.click": {"element": "a", "ref": "s1e1"},
+    "page.hover": {"element": "a", "ref": "s1e1"},
+    "page.uploadFile": {"element": "a", "ref": "s1e1", "paths": ["/a"]},
+    "page.drag": {
+        "startElement": "a",
+        "startRef": "s1e1",
+        "endElement": "b",
+        "endRef": "s1e2",
+    },
+    "page.type": {"element": "a", "ref": "s1e1", "text": "", "submit": False},
+    "page.selectOption": {"element": "a", "ref": "s1e1", "values": ["x"]},
+    "page.pressKey": {"key": "a"},
+    "page.navigate": {"url": "https://example.test/"},
+    "page.wait": {"time": 1},
+    "page.waitFor": {"text": "a", "state": "visible", "timeout": 1},
+    "page.downloadFile": {"element": "a", "ref": "s1e1", "timeout": 1},
+    "page.recordVideo": {"filename": "a.webm", "duration": 1},
+    "page.dialogRespond": {"dialogRef": "s1d1", "action": "accept"},
+}
+
+
+def test_every_page_command_accepts_an_optional_tab_id() -> None:
+    commands = PROTOCOL_SCHEMA["$defs"]["commandRequest"]["properties"]["type"]["enum"]
+    assert set(PAGE_PARAMS) == {c for c in commands if c.startswith("page.")}
+    for command, params in PAGE_PARAMS.items():
+        validate_server_message({"id": ID, "type": command, "params": params})
+        validate_server_message(
+            {"id": ID, "type": command, "params": {**params, "tabId": 7}}
+        )
+        for bad in ("7", -1, None):
+            with pytest.raises(ProtocolValidationError):
+                validate_server_message(
+                    {"id": ID, "type": command, "params": {**params, "tabId": bad}}
+                )
+
+
+def test_only_open_and_activate_accept_set_target() -> None:
+    for command, params, accepted in [
+        ("tabs.open", {"url": "about:blank", "active": False}, True),
+        ("tabs.activate", {"tabId": 1}, True),
+        ("tabs.select", {"tabId": 1}, False),
+        ("tabs.close", {"tabId": 1}, False),
+    ]:
+        message = {
+            "id": ID,
+            "type": command,
+            "params": {**params, "setTarget": False},
+        }
+        if accepted:
+            validate_server_message(message)
+        else:
+            with pytest.raises(ProtocolValidationError):
+                validate_server_message(message)

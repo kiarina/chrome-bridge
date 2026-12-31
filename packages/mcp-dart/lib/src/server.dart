@@ -157,13 +157,34 @@ class ChromeBridgeServer {
   List<Map<String, dynamic>> instances() => _registry.instances();
 
   /// Calls the Direct API method [method] (`browser_snapshot`,
-  /// `browser_click`...) as one operation in the shared FIFO: its result, or
-  /// a [ChromeBridgeException].
+  /// `browser_click`...) as one operation: its result, or a
+  /// [ChromeBridgeException]. With a `tab_id` it runs beside the operations in
+  /// other tabs and beside an exclusive session; without one it waits its turn
+  /// for the shared target.
   Future<Object?> call(String method, Map<String, dynamic> arguments) =>
-      _coordinator.singleCall(
-        () => callDirect(_controller, method, arguments),
-        timeout: settings.operationWait,
-      );
+      _call(method, arguments);
+
+  Future<Object?> _call(
+    String method,
+    Map<String, dynamic> arguments, {
+    (String, String)? session,
+    void Function()? onEntered,
+  }) async {
+    if (session != null) _coordinator.requireSession(session.$1, session.$2);
+    final parsed = parseArguments(method, arguments);
+    return runInLane(
+      _coordinator,
+      _controller,
+      method,
+      parsed,
+      () {
+        onEntered?.call();
+        return callDirect(_controller, method, parsed);
+      },
+      timeout: settings.operationWait,
+      session: session,
+    );
+  }
 
   /// Takes the exclusive session: other clients of this server wait until it
   /// is released (or idle past [idleTtl] without a call, or past
@@ -404,30 +425,18 @@ class ChromeBridgeServer {
           final authorization = request.headers.value(
             HttpHeaders.authorizationHeader,
           );
-          Future<Object?> run() {
-            entered = true;
-            return callDirect(
-              _controller,
-              name,
-              arguments.cast<String, dynamic>(),
+          if ((sessionId == null) != (authorization == null)) {
+            throw const SessionAuthenticationError(
+              'Session ID and bearer token must be provided together',
             );
           }
-
-          if (sessionId == null && authorization == null) {
-            return _coordinator.singleCall(
-              run,
-              timeout: settings.operationWait,
-            );
-          }
-          if (sessionId != null && authorization != null) {
-            return _coordinator.sessionCall(
-              sessionId,
-              _sessionToken(request),
-              run,
-            );
-          }
-          throw const SessionAuthenticationError(
-            'Session ID and bearer token must be provided together',
+          return _call(
+            name,
+            arguments.cast<String, dynamic>(),
+            session: sessionId == null
+                ? null
+                : (sessionId, _sessionToken(request)),
+            onEntered: () => entered = true,
           );
         },
         outcomeUnknown: (e) =>
@@ -454,7 +463,7 @@ class ChromeBridgeServer {
         InvalidArgumentError() => (400, 'invalid_argument', false),
         SessionAuthenticationError() => (401, 'invalid_session_token', false),
         SessionNotFoundError() => (409, 'session_expired', false),
-        CoordinatorBusyError() => (409, 'busy', true),
+        CoordinatorBusyError() || ExtensionBusyError() => (409, 'busy', true),
         ExtensionUnavailableError() => (503, 'extension_unavailable', true),
         ExtensionCommandError() => (502, 'extension_command_failed', false),
         _ => (500, 'internal_error', false),
@@ -580,7 +589,9 @@ class _SocketAdapter implements ExtensionSocket {
 }
 
 /// The exclusive session of [ChromeBridgeServer.session]: its calls run one
-/// at a time while every other client waits. Release it when done.
+/// at a time while every other client of the shared target waits. Calls that
+/// name a tab wait only for that tab, inside and outside the session. Release
+/// it when done.
 class ChromeBridgeSession {
   ChromeBridgeSession._(this._server, this._lease) {
     final every = _lease.idleTtl ~/ 3;
@@ -600,12 +611,8 @@ class ChromeBridgeSession {
   final SessionLease _lease;
   Timer? _heartbeat;
 
-  Future<Object?> call(String method, Map<String, dynamic> arguments) =>
-      _server._coordinator.sessionCall(
-        _lease.sessionId,
-        _lease.token,
-        () => callDirect(_server._controller, method, arguments),
-      );
+  Future<Object?> call(String method, Map<String, dynamic> arguments) => _server
+      ._call(method, arguments, session: (_lease.sessionId, _lease.token));
 
   /// Lets other clients use Chrome again.
   void release() {

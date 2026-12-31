@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'controller.dart';
+import 'coordinator.dart';
 import 'errors.dart';
 import 'generated/contract.g.dart';
 import 'registry.dart';
@@ -99,61 +100,64 @@ Object? _coerce(String tool, String name, Json spec, Object? value) {
 
 /// Runs the Direct API method [method] with its parsed arguments: the
 /// result as the Direct API returns it.
-Future<Object?> callDirect(BrowserController c, String method, Json raw) async {
-  final a = parseArguments(method, raw);
+Future<Object?> callDirect(BrowserController c, String method, Json a) async {
   final browserId = a['browser_id'] as String?;
   final video = a['video_filename'] as String?;
+  final tabId = a['tab_id'] as int?;
   switch (method) {
     case 'browser_instances':
       return c.instances();
     case 'browser_screenshot':
-      return c.screenshotResult(browserId);
+      return c.screenshotResult(browserId, tabId);
     case 'browser_get_console_logs':
-      return c.consoleLogs(browserId);
+      return c.consoleLogs(browserId, tabId);
     case 'browser_press_key':
-      return c.pressKeyResult(a['key'] as String, browserId, video);
+      return c.pressKeyResult(a['key'] as String, browserId, video, tabId);
     case 'browser_wait':
-      return c.waitResult(a['time'] as num, browserId, video);
+      return c.waitResult(a['time'] as num, browserId, video, tabId);
   }
-  return _common(c, method, a, browserId, video);
+  return _common(c, method, a, browserId, video, tabId);
 }
 
 /// The result of an MCP tool: what the tool returns ([value]), or the PNG
 /// image (base64) of `browser_screenshot`.
 typedef McpToolResult = ({Object? value, String? image});
 
-/// Runs the MCP tool [name]: its result as MCP shows it.
+/// Runs the MCP tool [name] with its parsed arguments: its result as MCP shows it.
 Future<McpToolResult> callMcpTool(
   BrowserController c,
   String name,
-  Json raw,
+  Json a,
 ) async {
-  final a = parseArguments(name, raw);
   final browserId = a['browser_id'] as String?;
   final video = a['video_filename'] as String?;
+  final tabId = a['tab_id'] as int?;
   switch (name) {
     case 'browser_instances':
       return (value: c.instances(), image: null);
     case 'browser_screenshot':
       return (
         value: null,
-        image: (await c.screenshotResult(browserId))['data'] as String,
+        image: (await c.screenshotResult(browserId, tabId))['data'] as String,
       );
     case 'browser_get_console_logs':
-      final entries = await c.consoleLogs(browserId);
+      final entries = await c.consoleLogs(browserId, tabId);
       return (value: entries.map(jsonEncode).join('\n'), image: null);
     case 'browser_press_key':
       return (
-        value: await c.pressKey(a['key'] as String, browserId, video),
+        value: await c.pressKey(a['key'] as String, browserId, video, tabId),
         image: null,
       );
     case 'browser_wait':
       return (
-        value: await c.wait(a['time'] as num, browserId, video),
+        value: await c.wait(a['time'] as num, browserId, video, tabId),
         image: null,
       );
   }
-  return (value: await _common(c, name, a, browserId, video), image: null);
+  return (
+    value: await _common(c, name, a, browserId, video, tabId),
+    image: null,
+  );
 }
 
 Future<Object?> _common(
@@ -162,27 +166,38 @@ Future<Object?> _common(
   Json a,
   String? browserId,
   String? video,
+  int? tabId,
 ) {
   List<String> strings(Object? v) => [for (final x in v as List) x as String];
   switch (method) {
     case 'browser_tabs':
       return c.listTabs(browserId);
     case 'browser_tab_open':
-      return c.openTab(a['url'] as String, a['active'] as bool, browserId);
+      return c.openTab(
+        a['url'] as String,
+        a['active'] as bool,
+        browserId,
+        a['set_target'] as bool,
+      );
     case 'browser_tab_close':
       return c.closeTab(a['tab_id'] as int, browserId);
     case 'browser_tab_select':
       return c.selectTab(a['tab_id'] as int, browserId);
     case 'browser_tab_activate':
-      return c.activateTab(a['tab_id'] as int, browserId);
+      return c.activateTab(
+        a['tab_id'] as int,
+        browserId,
+        a['set_target'] as bool,
+      );
     case 'browser_snapshot':
-      return c.snapshot(browserId);
+      return c.snapshot(browserId, tabId);
     case 'browser_dialog_respond':
       return c.respondToDialog(
         a['dialog_ref'] as String,
         a['action'] as String,
         a['prompt_text'] as String?,
         browserId,
+        tabId,
       );
     case 'browser_click':
       return c.click(
@@ -190,6 +205,7 @@ Future<Object?> _common(
         a['ref'] as String,
         browserId,
         video,
+        tabId,
       );
     case 'browser_hover':
       return c.hover(
@@ -197,6 +213,7 @@ Future<Object?> _common(
         a['ref'] as String,
         browserId,
         video,
+        tabId,
       );
     case 'browser_drag':
       return c.drag(
@@ -206,6 +223,7 @@ Future<Object?> _common(
         a['endRef'] as String,
         browserId,
         video,
+        tabId,
       );
     case 'browser_upload_file':
       return c.uploadFiles(
@@ -214,6 +232,7 @@ Future<Object?> _common(
         strings(a['paths']),
         browserId,
         video,
+        tabId,
       );
     case 'browser_type':
       return c.typeText(
@@ -223,6 +242,7 @@ Future<Object?> _common(
         a['submit'] as bool,
         browserId,
         video,
+        tabId,
       );
     case 'browser_select_option':
       return c.selectOption(
@@ -231,13 +251,14 @@ Future<Object?> _common(
         strings(a['values']),
         browserId,
         video,
+        tabId,
       );
     case 'browser_navigate':
-      return c.navigate(a['url'] as String, browserId, video);
+      return c.navigate(a['url'] as String, browserId, video, tabId);
     case 'browser_go_back':
-      return c.goBack(browserId, video);
+      return c.goBack(browserId, video, tabId);
     case 'browser_go_forward':
-      return c.goForward(browserId, video);
+      return c.goForward(browserId, video, tabId);
     case 'browser_wait_for':
       return c.waitFor(
         a['text'] as String,
@@ -245,6 +266,7 @@ Future<Object?> _common(
         a['timeout'] as num,
         browserId,
         video,
+        tabId,
       );
     case 'browser_download_file':
       return c.downloadFile(
@@ -252,13 +274,50 @@ Future<Object?> _common(
         a['ref'] as String,
         a['timeout'] as num,
         browserId,
+        tabId,
       );
     case 'browser_record_video':
       return c.recordVideo(
         a['filename'] as String,
         a['duration'] as num,
         browserId,
+        tabId,
       );
   }
   throw MethodNotFoundError('Unknown browser method: $method');
+}
+
+/// Runs [body], the operation [method] with its parsed arguments [a], when the
+/// operations it has to wait for are done: those on the shared target (and an
+/// exclusive session), those in the tab it names, or none.
+Future<T> runInLane<T>(
+  OperationCoordinator coordinator,
+  BrowserController c,
+  String method,
+  Json a,
+  Future<T> Function() body, {
+  required Duration timeout,
+  (String, String)? session,
+}) {
+  Future<T> shared() => session == null
+      ? coordinator.singleCall(body, timeout: timeout)
+      : coordinator.sessionCall(session.$1, session.$2, body);
+  if (method == 'browser_instances' || method == 'browser_tabs') {
+    return coordinator.unsharedCall(body);
+  }
+  if (method == 'browser_tab_select' || a['set_target'] == true) {
+    return shared();
+  }
+  if (method == 'browser_tab_open') return coordinator.unsharedCall(body);
+  final tabId = a['tab_id'] as int?;
+  if (tabId == null) return shared();
+  final browserId = a['browser_id'] as String?;
+  if (!c.supportsNamedTabs(browserId)) {
+    // An older extension refuses a named tab at once, but closes one directly.
+    return method == 'browser_tab_close'
+        ? shared()
+        : coordinator.unsharedCall(body);
+  }
+  final tab = (c.resolveBrowserId(browserId), tabId);
+  return coordinator.tabCall(tab, body, timeout: timeout);
 }

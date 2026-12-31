@@ -375,10 +375,16 @@ class ChromeBridgeSession:
         url: str = "about:blank",
         active: bool = True,
         browser_id: str | None = None,
+        set_target: bool = True,
     ) -> Tab:
         return await self._typed_call(
             "browser_tab_open",
-            {"url": url, "active": active, "browser_id": browser_id},
+            {
+                "url": url,
+                "active": active,
+                "browser_id": browser_id,
+                **({} if set_target else {"set_target": False}),
+            },
             Tab._from_result,
         )
 
@@ -401,17 +407,23 @@ class ChromeBridgeSession:
         )
 
     async def browser_tab_activate(
-        self, tab_id: int, browser_id: str | None = None
+        self, tab_id: int, browser_id: str | None = None, set_target: bool = True
     ) -> Tab:
         return await self._typed_call(
             "browser_tab_activate",
-            {"tab_id": tab_id, "browser_id": browser_id},
+            {
+                "tab_id": tab_id,
+                "browser_id": browser_id,
+                **({} if set_target else {"set_target": False}),
+            },
             Tab._from_result,
         )
 
-    async def browser_snapshot(self, browser_id: str | None = None) -> PageState:
+    async def browser_snapshot(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> PageState:
         return await self._typed_call(
-            "browser_snapshot", {"browser_id": browser_id}, _page_state
+            "browser_snapshot", {"browser_id": browser_id, **_tab(tab_id)}, _page_state
         )
 
     async def browser_dialog_respond(
@@ -420,6 +432,7 @@ class ChromeBridgeSession:
         action: str,
         prompt_text: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState:
         return await self._typed_call(
             "browser_dialog_respond",
@@ -428,6 +441,7 @@ class ChromeBridgeSession:
                 "action": action,
                 "prompt_text": prompt_text,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             _page_state,
         )
@@ -438,10 +452,11 @@ class ChromeBridgeSession:
         ref: str,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_click",
-            _element_arguments(element, ref, video_filename, browser_id),
+            _element_arguments(element, ref, video_filename, browser_id, tab_id),
             recorded=video_filename is not None,
         )
 
@@ -451,10 +466,11 @@ class ChromeBridgeSession:
         ref: str,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_hover",
-            _element_arguments(element, ref, video_filename, browser_id),
+            _element_arguments(element, ref, video_filename, browser_id, tab_id),
             recorded=video_filename is not None,
         )
 
@@ -466,6 +482,7 @@ class ChromeBridgeSession:
         end_ref: str,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_drag",
@@ -476,6 +493,7 @@ class ChromeBridgeSession:
                 "endRef": end_ref,
                 "video_filename": video_filename,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             recorded=video_filename is not None,
         )
@@ -487,8 +505,9 @@ class ChromeBridgeSession:
         paths: list[str],
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
-        arguments = _element_arguments(element, ref, video_filename, browser_id)
+        arguments = _element_arguments(element, ref, video_filename, browser_id, tab_id)
         arguments["paths"] = paths
         return await self._snapshot_call(
             "browser_upload_file", arguments, recorded=video_filename is not None
@@ -502,8 +521,9 @@ class ChromeBridgeSession:
         submit: bool = False,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
-        arguments = _element_arguments(element, ref, video_filename, browser_id)
+        arguments = _element_arguments(element, ref, video_filename, browser_id, tab_id)
         arguments.update({"text": text, "submit": submit})
         return await self._snapshot_call(
             "browser_type", arguments, recorded=video_filename is not None
@@ -516,8 +536,9 @@ class ChromeBridgeSession:
         values: list[str],
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
-        arguments = _element_arguments(element, ref, video_filename, browser_id)
+        arguments = _element_arguments(element, ref, video_filename, browser_id, tab_id)
         arguments["values"] = values
         return await self._snapshot_call(
             "browser_select_option", arguments, recorded=video_filename is not None
@@ -528,6 +549,7 @@ class ChromeBridgeSession:
         key: str,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> KeyPress | BrowserDialogSnapshot | RecordedResult[KeyPress]:
         return await self._typed_call(
             "browser_press_key",
@@ -535,6 +557,7 @@ class ChromeBridgeSession:
                 "key": key,
                 "video_filename": video_filename,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             lambda value: (
                 BrowserDialogSnapshot._from_result(value)
@@ -551,6 +574,7 @@ class ChromeBridgeSession:
         url: str,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_navigate",
@@ -558,6 +582,7 @@ class ChromeBridgeSession:
                 "url": url,
                 "video_filename": video_filename,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             recorded=video_filename is not None,
         )
@@ -566,10 +591,15 @@ class ChromeBridgeSession:
         self,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_go_back",
-            {"video_filename": video_filename, "browser_id": browser_id},
+            {
+                "video_filename": video_filename,
+                "browser_id": browser_id,
+                **_tab(tab_id),
+            },
             recorded=video_filename is not None,
         )
 
@@ -577,10 +607,15 @@ class ChromeBridgeSession:
         self,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_go_forward",
-            {"video_filename": video_filename, "browser_id": browser_id},
+            {
+                "video_filename": video_filename,
+                "browser_id": browser_id,
+                **_tab(tab_id),
+            },
             recorded=video_filename is not None,
         )
 
@@ -589,6 +624,7 @@ class ChromeBridgeSession:
         time: float,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> WaitResult | BrowserDialogSnapshot | RecordedResult[WaitResult]:
         return await self._typed_call(
             "browser_wait",
@@ -596,6 +632,7 @@ class ChromeBridgeSession:
                 "time": time,
                 "video_filename": video_filename,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             lambda value: (
                 BrowserDialogSnapshot._from_result(value)
@@ -614,6 +651,7 @@ class ChromeBridgeSession:
         timeout: float = 10,
         video_filename: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> PageState | RecordedResult[PageState]:
         return await self._snapshot_call(
             "browser_wait_for",
@@ -623,6 +661,7 @@ class ChromeBridgeSession:
                 "timeout": timeout,
                 "video_filename": video_filename,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             recorded=video_filename is not None,
         )
@@ -633,6 +672,7 @@ class ChromeBridgeSession:
         ref: str,
         timeout: float = 10,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> DownloadFileResult | BrowserDialogSnapshot:
         return await self._typed_call(
             "browser_download_file",
@@ -641,6 +681,7 @@ class ChromeBridgeSession:
                 "ref": ref,
                 "timeout": timeout,
                 "browser_id": browser_id,
+                **_tab(tab_id),
             },
             lambda value: (
                 BrowserDialogSnapshot._from_result(value)
@@ -651,25 +692,38 @@ class ChromeBridgeSession:
         )
 
     async def browser_record_video(
-        self, filename: str, duration: float, browser_id: str | None = None
+        self,
+        filename: str,
+        duration: float,
+        browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> Recording:
         return await self._typed_call(
             "browser_record_video",
-            {"filename": filename, "duration": duration, "browser_id": browser_id},
+            {
+                "filename": filename,
+                "duration": duration,
+                "browser_id": browser_id,
+                **_tab(tab_id),
+            },
             Recording._from_result,
         )
 
-    async def browser_screenshot(self, browser_id: str | None = None) -> Screenshot:
+    async def browser_screenshot(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> Screenshot:
         return await self._typed_call(
-            "browser_screenshot", {"browser_id": browser_id}, Screenshot._from_result
+            "browser_screenshot",
+            {"browser_id": browser_id, **_tab(tab_id)},
+            Screenshot._from_result,
         )
 
     async def browser_get_console_logs(
-        self, browser_id: str | None = None
+        self, browser_id: str | None = None, tab_id: int | None = None
     ) -> list[ConsoleEntry]:
         return await self._typed_call(
             "browser_get_console_logs",
-            {"browser_id": browser_id},
+            {"browser_id": browser_id, **_tab(tab_id)},
             lambda value: [ConsoleEntry._from_result(item) for item in _list(value)],
         )
 
@@ -695,13 +749,19 @@ def _element_arguments(
     ref: str,
     video_filename: str | None,
     browser_id: str | None,
+    tab_id: int | None,
 ) -> dict[str, Any]:
     return {
         "element": element,
         "ref": ref,
         "video_filename": video_filename,
         "browser_id": browser_id,
+        **_tab(tab_id),
     }
+
+
+def _tab(tab_id: int | None) -> dict[str, int]:
+    return {} if tab_id is None else {"tab_id": tab_id}
 
 
 def _recorded_page_state(value: Any) -> RecordedResult[PageState]:

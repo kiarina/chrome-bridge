@@ -6,6 +6,11 @@ here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Page methods accept `tab_id` as their last argument, and `browser_tab_open` and
+  `browser_tab_activate` accept `set_target`. Both need extension 0.7.0.
+
 ## [0.6.0] - 2026-10-15
 
 ### Changed

@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Page operations can name their tab. They leave the selected target alone, and
+  operations in different tabs run at the same time. Operations in one tab still run one
+  at a time; one that waits more than 10 seconds for its tab fails with nothing sent.
+- Opening and showing a tab can leave the target unchanged.
+- The popup lists the tabs that operations named in the last 5 minutes, and their titles
+  carry the `◉` mark meanwhile.
+
+### Changed
+
+- A browser dialog blocks only its own tab. Other tabs stay usable while it is open.
+
 ## [0.6.0] - 2026-10-15
 
 ### Changed

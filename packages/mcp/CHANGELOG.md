@@ -6,6 +6,22 @@ here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Every page tool accepts an optional `tab_id`: the call acts on that tab instead of the
+  shared target, at the same time as calls in other tabs. `browser_tab_open` and
+  `browser_tab_activate` accept `set_target=false`. Both need extension 0.7.0; with an
+  older one the call is refused before anything is sent. Without the new arguments the
+  tools work as before.
+
+### Changed
+
+- An exclusive session holds the shared target instead of the whole browser. Calls that
+  name a tab, `browser_instances`, `browser_tabs` and `browser_tab_close` no longer wait
+  for it.
+- An unknown Direct API method or an invalid argument is reported without waiting for a
+  turn.
+
 ## [0.6.0] - 2026-10-15
 
 ### Changed

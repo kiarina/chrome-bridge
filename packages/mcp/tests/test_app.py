@@ -287,7 +287,7 @@ def test_mcp_call_cannot_enter_during_direct_session() -> None:
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "browser_instances", "arguments": {}},
+                "params": {"name": "browser_snapshot", "arguments": {}},
             },
             headers={"Accept": "application/json, text/event-stream"},
         )
@@ -300,6 +300,28 @@ def test_mcp_call_cannot_enter_during_direct_session() -> None:
             "X-Chrome-Bridge-Session": created["sessionId"],
         }
         client.delete(f"/api/v1/sessions/{created['sessionId']}", headers=headers)
+
+
+def test_every_page_tool_takes_a_tab_id() -> None:
+    app = create_app(Settings())
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        tools = client.get("/api/v1/tools").json()["tools"]
+    without = {
+        tool["name"]
+        for tool in tools
+        if "tab_id" not in tool["inputSchema"]["properties"]
+    }
+    assert without == {"browser_instances", "browser_tabs", "browser_tab_open"}
+    required = {
+        tool["name"]
+        for tool in tools
+        if "tab_id" in tool["inputSchema"].get("required", [])
+    }
+    assert required == {
+        "browser_tab_close",
+        "browser_tab_select",
+        "browser_tab_activate",
+    }
 
 
 def test_tools_include_non_focusing_tab_select() -> None:
@@ -320,7 +342,8 @@ def test_tools_include_non_focusing_tab_select() -> None:
         assert "if none exists" in tools["browser_navigate"]["description"]
         assert "browser_snapshot" in tools
         assert set(tools["browser_snapshot"]["inputSchema"]["properties"]) == {
-            "browser_id"
+            "tab_id",
+            "browser_id",
         }
         assert "browser_click" in tools
         click_schema = tools["browser_click"]["inputSchema"]
@@ -329,6 +352,7 @@ def test_tools_include_non_focusing_tab_select() -> None:
             "element",
             "ref",
             "video_filename",
+            "tab_id",
             "browser_id",
         }
         assert set(tools["browser_drag"]["inputSchema"]["required"]) == {
@@ -375,10 +399,12 @@ def test_tools_include_non_focusing_tab_select() -> None:
         assert set(tools["browser_navigate"]["inputSchema"]["required"]) == {"url"}
         assert set(tools["browser_go_back"]["inputSchema"]["properties"]) == {
             "video_filename",
+            "tab_id",
             "browser_id",
         }
         assert set(tools["browser_go_forward"]["inputSchema"]["properties"]) == {
             "video_filename",
+            "tab_id",
             "browser_id",
         }
         assert (
@@ -388,6 +414,7 @@ def test_tools_include_non_focusing_tab_select() -> None:
         assert set(tools["browser_wait"]["inputSchema"]["properties"]) == {
             "time",
             "video_filename",
+            "tab_id",
             "browser_id",
         }
         assert set(tools["browser_wait_for"]["inputSchema"]["required"]) == {"text"}
@@ -396,6 +423,7 @@ def test_tools_include_non_focusing_tab_select() -> None:
             "state",
             "timeout",
             "video_filename",
+            "tab_id",
             "browser_id",
         }
         assert set(tools["browser_download_file"]["inputSchema"]["required"]) == {
@@ -406,6 +434,7 @@ def test_tools_include_non_focusing_tab_select() -> None:
             "element",
             "ref",
             "timeout",
+            "tab_id",
             "browser_id",
         }
         assert set(tools["browser_record_video"]["inputSchema"]["required"]) == {
@@ -413,10 +442,12 @@ def test_tools_include_non_focusing_tab_select() -> None:
             "duration",
         }
         assert set(tools["browser_screenshot"]["inputSchema"]["properties"]) == {
-            "browser_id"
+            "tab_id",
+            "browser_id",
         }
         assert set(tools["browser_get_console_logs"]["inputSchema"]["properties"]) == {
-            "browser_id"
+            "tab_id",
+            "browser_id",
         }
         for name, tool in tools.items():
             if name != "browser_instances":

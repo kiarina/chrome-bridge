@@ -27,6 +27,10 @@ const recordingProbeFiles = new Map([
 const runtimeSourceDir = process.env.CHROME_BRIDGE_E2E_EXTENSION_DIR
   ? path.resolve(process.env.CHROME_BRIDGE_E2E_EXTENSION_DIR)
   : extensionDir;
+// The version under test, which need not be the working tree's.
+export const { version: EXTENSION_VERSION } = JSON.parse(
+  await readFile(path.join(runtimeSourceDir, "manifest.json"), "utf8"),
+);
 
 function withTimeout(promise, timeoutMs, label) {
   let timer;

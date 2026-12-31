@@ -14,7 +14,15 @@ import 'package:chrome_bridge_mcp/chrome_bridge_mcp.dart';
 final server = await ChromeBridgeServer.start(); // 127.0.0.1:8765
 final snapshot = await server.call('browser_snapshot', {});
 
-// Hold Chrome for a series of operations: other clients wait meanwhile.
+// Work in a tab of your own: such calls run beside the operations in other tabs.
+final tab = await server.call('browser_tab_open', {'set_target': false}) as Map;
+await server.call('browser_navigate', {
+  'url': 'https://example.com/',
+  'tab_id': tab['id'],
+});
+
+// Hold the shared target for a series of operations: other clients that name no
+// tab wait meanwhile.
 final session = await server.session();
 try {
   await session.call('browser_click', {'element': 'Save', 'ref': 's3e1'});

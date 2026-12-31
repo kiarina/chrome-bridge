@@ -64,9 +64,13 @@ class _Waiter {
   SessionLease? grantedLease;
 }
 
-/// A fair, process-wide lease for all browser operations (the Python
-/// server's `OperationCoordinator`): one operation at a time in FIFO order,
-/// or every operation of one exclusive session.
+/// Decides which browser operations may run at the same time (the Python
+/// server's `OperationCoordinator`).
+///
+/// Operations on the shared target take one fair, process-wide lease: one at a
+/// time in FIFO order, or every such operation of one exclusive session.
+/// Operations that name their tab only wait for each other within that tab,
+/// and run beside the lease.
 class OperationCoordinator {
   OperationCoordinator({
     DateTime Function()? clock,
@@ -79,10 +83,13 @@ class OperationCoordinator {
   final _waiters = Queue<_Waiter>();
   SessionLease? _activeSession;
   bool _singleActive = false;
+  final _tabs = <Object, Queue<Completer<void>>>{};
+  int _unsharedCalls = 0;
   bool _closed = false;
   Timer? _reaper;
 
-  bool get busy => _activeSession != null || _singleActive;
+  bool get busy => _sharedBusy || _unsharedCalls > 0;
+  bool get _sharedBusy => _activeSession != null || _singleActive;
   int get waiterCount => _waiters.length;
 
   void start() =>
@@ -204,6 +211,65 @@ class OperationCoordinator {
     }
   }
 
+  /// Checks a session for a call that does not need its lease.
+  void requireSession(String sessionId, String token) {
+    final lease = _requireSession(sessionId, token);
+    if (!_clock().isBefore(lease.deadline)) {
+      _expireSession(lease);
+      throw const SessionNotFoundError('Exclusive session expired');
+    }
+  }
+
+  /// Runs [body], a call that neither uses nor changes the shared target.
+  Future<T> unsharedCall<T>(Future<T> Function() body) async {
+    if (_closed) throw StateError('Coordinator closed');
+    _unsharedCalls++;
+    _onActivity?.call();
+    try {
+      return await body();
+    } finally {
+      _unsharedCalls--;
+      _onActivity?.call();
+    }
+  }
+
+  /// Runs [body] in its own [tab], after the earlier calls in that tab.
+  Future<T> tabCall<T>(
+    Object tab,
+    Future<T> Function() body, {
+    Duration timeout = const Duration(seconds: 30),
+  }) => unsharedCall(() async {
+    // The tab's queue exists while a call runs in it, and holds the waiters.
+    final queue = _tabs[tab];
+    if (queue == null) {
+      _tabs[tab] = Queue();
+    } else {
+      final turn = Completer<void>();
+      queue.add(turn);
+      try {
+        await turn.future.timeout(timeout);
+      } on TimeoutException {
+        // Not in the queue any more: its turn came as the time ran out.
+        if (queue.remove(turn)) {
+          throw const CoordinatorBusyError(
+            'The tab is in use by another operation. Nothing was sent; '
+            'try again later.',
+          );
+        }
+      }
+    }
+    try {
+      return await body();
+    } finally {
+      final waiting = _tabs[tab]!;
+      if (waiting.isEmpty) {
+        _tabs.remove(tab);
+      } else {
+        waiting.removeFirst().complete();
+      }
+    }
+  });
+
   void _enqueue(_Waiter waiter) {
     if (_closed) throw StateError('Coordinator closed');
     _waiters.add(waiter);
@@ -224,7 +290,7 @@ class OperationCoordinator {
   }
 
   void _grantNext() {
-    if (busy) return;
+    if (_sharedBusy) return;
     while (_waiters.isNotEmpty) {
       final waiter = _waiters.removeFirst();
       if (waiter.completer.isCompleted) continue;

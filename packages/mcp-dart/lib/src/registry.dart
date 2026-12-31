@@ -11,6 +11,10 @@ typedef Json = Map<String, dynamic>;
 /// extension sends that late is ignored instead of breaking the connection.
 const lateAnswerWindow = Duration(seconds: 120);
 
+/// How long the extension lets an operation wait for a tab another one is
+/// using. An operation that may have to wait gets this much longer to answer.
+const tabWait = Duration(seconds: 10);
+
 /// The extension's end of one WebSocket.
 abstract interface class ExtensionSocket {
   void sendJson(Object message);
@@ -39,6 +43,55 @@ class BrowserConnection {
   final Duration _timeout;
   final _pending = <String, Completer<Object?>>{};
   final _timedOut = <String, DateTime>{};
+  int _namedTabRequests = 0;
+
+  /// Whether the connected extension is at least this version.
+  bool supports(int major, int minor, int patch) {
+    final m = RegExp(
+      r'^(\d+)\.(\d+)\.(\d+)(?:\.\d+)?$',
+    ).firstMatch(extensionVersion);
+    if (m == null) return false;
+    for (final (i, min) in [major, minor, patch].indexed) {
+      final v = int.parse(m[i + 1]!);
+      if (v != min) return v > min;
+    }
+    return true;
+  }
+
+  /// Requests a page operation on the shared target, or on the tab [tabId].
+  Future<Object?> pageRequest(
+    String command,
+    Json params, {
+    int? tabId,
+    Duration? timeout,
+  }) async {
+    final limit = timeout ?? _timeout;
+    if (tabId == null) {
+      // Only an operation that names the target's tab can be in the way, or
+      // one that still runs after its answer was given up on.
+      final mayWait = _namedTabRequests > 0 || _timedOut.isNotEmpty;
+      return request(
+        command,
+        params,
+        timeout: mayWait ? limit + tabWait : limit,
+      );
+    }
+    _namedTabRequests++;
+    try {
+      return await request(command, {
+        ...params,
+        'tabId': tabId,
+      }, timeout: limit + tabWait);
+    } finally {
+      _namedTabRequests--;
+    }
+  }
+
+  /// Closes the tab [tabId]. The extension lets a running operation in it
+  /// finish first.
+  Future<Object?> closeTab(int tabId) => request('tabs.close', {
+    'tabId': tabId,
+  }, timeout: supports(0, 7, 0) ? _timeout + tabWait : _timeout);
 
   Json asJson() => {
     'browserId': browserId,
@@ -118,10 +171,11 @@ class BrowserConnection {
     if (message['ok'] == true) {
       completer.complete(message['result']);
     } else {
+      final detail = '${message['error'] ?? 'Extension command failed'}';
       completer.completeError(
-        ExtensionCommandError(
-          '${message['error'] ?? 'Extension command failed'}',
-        ),
+        detail.startsWith('Busy: ')
+            ? ExtensionBusyError(detail)
+            : ExtensionCommandError(detail),
       );
     }
     return null;

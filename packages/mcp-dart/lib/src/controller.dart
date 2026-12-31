@@ -17,27 +17,49 @@ class BrowserController {
   BrowserConnection _connection(String? browserId) =>
       _registry.resolve(browserId);
 
-  static List<int>? _version(String version) {
-    final m = RegExp(r'^(\d+)\.(\d+)\.(\d+)(?:\.\d+)?$').firstMatch(version);
-    return m == null ? null : [for (var i = 1; i <= 3; i++) int.parse(m[i]!)];
-  }
-
-  static bool _atLeast(List<int>? v, List<int> min) {
-    if (v == null) return false;
-    for (var i = 0; i < 3; i++) {
-      if (v[i] != min[i]) return v[i] > min[i];
-    }
-    return true;
-  }
-
-  static void _requireExtension(BrowserConnection c, List<int> min) {
-    if (!_atLeast(_version(c.extensionVersion), min)) {
+  static void _requireExtension(
+    BrowserConnection c,
+    int minor, [
+    String what = 'This tool requires',
+  ]) {
+    if (!c.supports(0, minor, 0)) {
       throw ExtensionCommandError(
-        'This tool requires Chrome Bridge extension ${min.join('.')} or newer; '
+        '$what Chrome Bridge extension 0.$minor.0 or newer; '
         "connected extension is '${c.extensionVersion}'. Upgrade the "
         'Chrome extension and retry with the same browser_id.',
       );
     }
+  }
+
+  String resolveBrowserId(String? browserId) =>
+      _connection(browserId).browserId;
+
+  /// Whether the browser's extension runs operations on named tabs.
+  bool supportsNamedTabs(String? browserId) {
+    try {
+      return _connection(browserId).supports(0, 7, 0);
+    } on ExtensionUnavailableError {
+      return false;
+    }
+  }
+
+  _Page _page(String? browserId, int? tabId) {
+    final c = _connection(browserId);
+    if (tabId != null) {
+      if (tabId < 0) {
+        throw const InvalidArgumentError(
+          'tab_id must be returned by browser_tabs',
+        );
+      }
+      _requireExtension(c, 7, 'tab_id requires');
+    }
+    return _Page(c, tabId);
+  }
+
+  static Json _targetParams(BrowserConnection c, bool setTarget) {
+    if (setTarget) return {};
+    _requireExtension(c, 7, 'set_target=false requires');
+    return {'setTarget': false};
   }
 
   static Json _withBrowserId(Json result, BrowserConnection c) =>
@@ -79,14 +101,15 @@ class BrowserController {
   Future<Json> _snapshotOperation(
     String command,
     Json params,
-    BrowserConnection c,
+    _Page page,
     String? videoFilename,
   ) async {
+    final c = page.connection;
     if (videoFilename != null) {
       validateRecordingFilename(videoFilename);
       params['videoFilename'] = videoFilename;
     }
-    final result = await c.request(command, params);
+    final result = await page.request(command, params);
     if (isDialogResult(result)) return _withBrowserId(_json(result), c);
     if (videoFilename != null) {
       if (!(result is Map &&
@@ -111,13 +134,7 @@ class BrowserController {
     return _withBrowserId(_json(result), c);
   }
 
-  Future<Json> _dictCommand(
-    String command,
-    Json params,
-    String? browserId,
-  ) async {
-    final c = _connection(browserId);
-    final result = await c.request(command, params);
+  static Json _tabResult(String command, Object? result, BrowserConnection c) {
     if (result is! Map) {
       throw ExtensionCommandError('$command returned an invalid response');
     }
@@ -135,27 +152,54 @@ class BrowserController {
     return [for (final tab in result) _withBrowserId(_json(tab), c)];
   }
 
-  Future<Json> openTab(String url, bool active, [String? browserId]) {
+  Future<Json> openTab(
+    String url,
+    bool active, [
+    String? browserId,
+    bool setTarget = true,
+  ]) async {
     if (!(url == 'about:blank' || _isHttpUrl(url))) {
       throw const InvalidArgumentError(
         'url must use http://, https://, or be about:blank',
       );
     }
-    return _dictCommand('tabs.open', {'url': url, 'active': active}, browserId);
+    final c = _connection(browserId);
+    final result = await c.request('tabs.open', {
+      'url': url,
+      'active': active,
+      ..._targetParams(c, setTarget),
+    });
+    return _tabResult('tabs.open', result, c);
   }
 
-  Future<Json> closeTab(int tabId, [String? browserId]) =>
-      _dictCommand('tabs.close', {'tabId': tabId}, browserId);
-
-  Future<Json> selectTab(int tabId, [String? browserId]) =>
-      _dictCommand('tabs.select', {'tabId': tabId}, browserId);
-
-  Future<Json> activateTab(int tabId, [String? browserId]) =>
-      _dictCommand('tabs.activate', {'tabId': tabId}, browserId);
-
-  Future<Json> snapshot([String? browserId]) async {
+  Future<Json> closeTab(int tabId, [String? browserId]) async {
     final c = _connection(browserId);
-    final result = await c.request('page.snapshot', {});
+    return _tabResult('tabs.close', await c.closeTab(tabId), c);
+  }
+
+  Future<Json> selectTab(int tabId, [String? browserId]) async {
+    final c = _connection(browserId);
+    final result = await c.request('tabs.select', {'tabId': tabId});
+    return _tabResult('tabs.select', result, c);
+  }
+
+  Future<Json> activateTab(
+    int tabId, [
+    String? browserId,
+    bool setTarget = true,
+  ]) async {
+    final c = _connection(browserId);
+    final result = await c.request('tabs.activate', {
+      'tabId': tabId,
+      ..._targetParams(c, setTarget),
+    });
+    return _tabResult('tabs.activate', result, c);
+  }
+
+  Future<Json> snapshot([String? browserId, int? tabId]) async {
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    final result = await page.request('page.snapshot', {});
     if (!isPageStateResult(result)) {
       throw const ExtensionCommandError(
         'page.snapshot returned an invalid response',
@@ -169,6 +213,7 @@ class BrowserController {
     String action, [
     String? promptText,
     String? browserId,
+    int? tabId,
   ]) async {
     if (!RegExp(r'^s[0-9]+d1$').hasMatch(dialogRef)) {
       throw const InvalidArgumentError(
@@ -178,13 +223,14 @@ class BrowserController {
     if (action != 'accept' && action != 'dismiss') {
       throw const InvalidArgumentError('action must be accept or dismiss');
     }
-    final c = _connection(browserId);
-    _requireExtension(c, [0, 4, 0]);
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    _requireExtension(c, 4);
     final params = <String, dynamic>{'dialogRef': dialogRef, 'action': action};
     if (promptText != null) params['promptText'] = promptText;
     // A retained download operation can legitimately consume its original
     // 60-second deadline after the dialog response resumes it.
-    final result = await c.request(
+    final result = await page.request(
       'page.dialogRespond',
       params,
       timeout: const Duration(seconds: 65),
@@ -202,6 +248,7 @@ class BrowserController {
     String ref, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     if (element.trim().isEmpty) {
       throw const InvalidArgumentError(
@@ -216,7 +263,7 @@ class BrowserController {
     return _snapshotOperation(
       'page.click',
       {'element': element, 'ref': ref},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -226,12 +273,13 @@ class BrowserController {
     String ref, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     validateElementRef(element, ref);
     return _snapshotOperation(
       'page.hover',
       {'element': element, 'ref': ref},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -243,6 +291,7 @@ class BrowserController {
     String endRef, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     validateElementRef(startElement, startRef);
     validateElementRef(endElement, endRef);
@@ -254,7 +303,7 @@ class BrowserController {
         'endElement': endElement,
         'endRef': endRef,
       },
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -265,13 +314,14 @@ class BrowserController {
     List<String> paths, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     validateElementRef(element, ref);
     final resolved = validateUploadPaths(paths);
     return _snapshotOperation(
       'page.uploadFile',
       {'element': element, 'ref': ref, 'paths': resolved},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -283,12 +333,13 @@ class BrowserController {
     bool submit, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     validateElementRef(element, ref);
     return _snapshotOperation(
       'page.type',
       {'element': element, 'ref': ref, 'text': text, 'submit': submit},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -299,6 +350,7 @@ class BrowserController {
     List<String> values, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     validateElementRef(element, ref);
     if (values.isEmpty) {
@@ -309,7 +361,7 @@ class BrowserController {
     return _snapshotOperation(
       'page.selectOption',
       {'element': element, 'ref': ref, 'values': values},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
@@ -320,8 +372,9 @@ class BrowserController {
     String key, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) async {
-    final result = await pressKeyResult(key, browserId, videoFilename);
+    final result = await pressKeyResult(key, browserId, videoFilename, tabId);
     if (isDialogResult(result)) return result;
     final completion = 'Pressed key $key';
     if (videoFilename != null) {
@@ -334,6 +387,7 @@ class BrowserController {
     String key, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) async {
     if (key.trim().isEmpty) {
       throw const InvalidArgumentError(
@@ -341,10 +395,11 @@ class BrowserController {
       );
     }
     if (videoFilename != null) validateRecordingFilename(videoFilename);
-    final c = _connection(browserId);
+    final page = _page(browserId, tabId);
+    final c = page.connection;
     final params = <String, dynamic>{'key': key};
     if (videoFilename != null) params['videoFilename'] = videoFilename;
-    final result = await c.request('page.pressKey', params);
+    final result = await page.request('page.pressKey', params);
     if (isDialogResult(result)) return _withBrowserId(_json(result), c);
     if (videoFilename != null) {
       if (!(result is Map &&
@@ -377,6 +432,7 @@ class BrowserController {
     String url, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     if (!_isHttpUrl(url)) {
       throw const InvalidArgumentError('url must use http:// or https://');
@@ -384,34 +440,38 @@ class BrowserController {
     return _snapshotOperation(
       'page.navigate',
       {'url': url},
-      _connection(browserId),
+      _page(browserId, tabId),
       videoFilename,
     );
   }
 
-  Future<Json> goBack([String? browserId, String? videoFilename]) =>
+  Future<Json> goBack([String? browserId, String? videoFilename, int? tabId]) =>
       _snapshotOperation(
         'page.goBack',
         {},
-        _connection(browserId),
+        _page(browserId, tabId),
         videoFilename,
       );
 
-  Future<Json> goForward([String? browserId, String? videoFilename]) =>
-      _snapshotOperation(
-        'page.goForward',
-        {},
-        _connection(browserId),
-        videoFilename,
-      );
+  Future<Json> goForward([
+    String? browserId,
+    String? videoFilename,
+    int? tabId,
+  ]) => _snapshotOperation(
+    'page.goForward',
+    {},
+    _page(browserId, tabId),
+    videoFilename,
+  );
 
   /// `browser_wait` as MCP shows it.
   Future<Object> wait(
     num time, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) async {
-    final result = await waitResult(time, browserId, videoFilename);
+    final result = await waitResult(time, browserId, videoFilename, tabId);
     if (isDialogResult(result)) return result;
     final completion = 'Waited for ${formatG(time)} seconds';
     if (videoFilename != null) {
@@ -424,15 +484,17 @@ class BrowserController {
     num time, [
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) async {
     if (!time.isFinite || time < 0 || time > 10) {
       throw const InvalidArgumentError('time must be between 0 and 10 seconds');
     }
     if (videoFilename != null) validateRecordingFilename(videoFilename);
-    final c = _connection(browserId);
+    final page = _page(browserId, tabId);
+    final c = page.connection;
     final params = <String, dynamic>{'time': time};
     if (videoFilename != null) params['videoFilename'] = videoFilename;
-    final result = await c.request('page.wait', params);
+    final result = await page.request('page.wait', params);
     if (isDialogResult(result)) return _withBrowserId(_json(result), c);
     if (videoFilename != null) {
       if (!(result is Map &&
@@ -469,6 +531,7 @@ class BrowserController {
     num timeout = 10,
     String? browserId,
     String? videoFilename,
+    int? tabId,
   ]) {
     if (text.trim().isEmpty) {
       throw const InvalidArgumentError(
@@ -483,12 +546,13 @@ class BrowserController {
         'timeout must be between 0 and 10 seconds',
       );
     }
-    final c = _connection(browserId);
-    _requireExtension(c, [0, 3, 0]);
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    _requireExtension(c, 3);
     return _snapshotOperation(
       'page.waitFor',
       {'text': text, 'state': state, 'timeout': timeout},
-      c,
+      page,
       videoFilename,
     );
   }
@@ -498,6 +562,7 @@ class BrowserController {
     String ref, [
     num timeout = 10,
     String? browserId,
+    int? tabId,
   ]) async {
     validateElementRef(element, ref);
     if (!timeout.isFinite || timeout < 0.1 || timeout > 60) {
@@ -505,9 +570,10 @@ class BrowserController {
         'timeout must be between 0.1 and 60 seconds',
       );
     }
-    final c = _connection(browserId);
-    _requireExtension(c, [0, 3, 0]);
-    final result = await c.request('page.downloadFile', {
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    _requireExtension(c, 3);
+    final result = await page.request('page.downloadFile', {
       'element': element,
       'ref': ref,
       'timeout': timeout,
@@ -531,6 +597,7 @@ class BrowserController {
     String filename,
     num duration, [
     String? browserId,
+    int? tabId,
   ]) async {
     validateRecordingFilename(filename);
     if (!duration.isFinite || duration < 0.5 || duration > 10) {
@@ -538,8 +605,9 @@ class BrowserController {
         'duration must be between 0.5 and 10 seconds',
       );
     }
-    final c = _connection(browserId);
-    final result = await c.request('page.recordVideo', {
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    final result = await page.request('page.recordVideo', {
       'filename': filename,
       'duration': duration,
     });
@@ -551,9 +619,10 @@ class BrowserController {
     return _withBrowserId(_json(result), c);
   }
 
-  Future<Json> screenshotResult([String? browserId]) async {
-    final c = _connection(browserId);
-    final result = await c.request('page.screenshot', {});
+  Future<Json> screenshotResult([String? browserId, int? tabId]) async {
+    final page = _page(browserId, tabId);
+    final c = page.connection;
+    final result = await page.request('page.screenshot', {});
     if (!(result is Map &&
         result['mimeType'] == 'image/png' &&
         result['data'] is String &&
@@ -583,9 +652,9 @@ class BrowserController {
     return _withBrowserId(_json(result), c);
   }
 
-  Future<List<Json>> consoleLogs([String? browserId]) async {
-    final c = _connection(browserId);
-    final result = await c.request('page.getConsoleLogs', {});
+  Future<List<Json>> consoleLogs([String? browserId, int? tabId]) async {
+    final page = _page(browserId, tabId);
+    final result = await page.request('page.getConsoleLogs', {});
     if (result is! List || result.length > 100) {
       throw const ExtensionCommandError(
         'page.getConsoleLogs returned an invalid response',
@@ -604,6 +673,17 @@ class BrowserController {
     }
     return [for (final entry in result) _json(entry)];
   }
+}
+
+/// Where a page operation goes: the shared target, or the tab [tabId].
+class _Page {
+  _Page(this.connection, this.tabId);
+
+  final BrowserConnection connection;
+  final int? tabId;
+
+  Future<Object?> request(String command, Json params, {Duration? timeout}) =>
+      connection.pageRequest(command, params, tabId: tabId, timeout: timeout);
 }
 
 Json _json(Object? value) => (value as Map).cast<String, dynamic>();

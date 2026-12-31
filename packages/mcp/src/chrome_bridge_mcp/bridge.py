@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 # sends that late is ignored instead of breaking the connection.
 LATE_ANSWER_WINDOW_SECONDS = 120.0
 
+# How long the extension lets an operation wait for a tab another one is using. An
+# operation that may have to wait gets this much longer to answer.
+TAB_WAIT_SECONDS = 10.0
+
 
 class ExtensionSocket(Protocol):
     async def send_json(self, data: Any) -> None: ...
@@ -37,6 +41,10 @@ class ExtensionUnavailableError(RuntimeError):
 
 class ExtensionCommandError(RuntimeError):
     """Raised when the extension rejects a command."""
+
+
+class ExtensionBusyError(ExtensionCommandError):
+    """Raised when the extension gave up waiting for a tab and sent nothing."""
 
 
 class BrowserConnection:
@@ -57,10 +65,44 @@ class BrowserConnection:
         self.protocol_version = protocol_version
         self.extension_version = extension_version
         self.identity_stable = identity_stable
-        self._timeout_seconds = timeout_seconds
+        self.command_timeout_seconds = timeout_seconds
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._timed_out: dict[str, float] = {}
         self._send_lock = asyncio.Lock()
+        self._named_tab_requests = 0
+
+    def supports(self, *version: int) -> bool:
+        """Whether the connected extension is at least this version."""
+        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?", self.extension_version)
+        return match is not None and tuple(map(int, match.groups())) >= version
+
+    async def page_request(
+        self,
+        command: str,
+        params: Mapping[str, Any],
+        *,
+        tab_id: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> Any:
+        """Request a page operation on the shared target, or on the named tab."""
+        timeout = (
+            self.command_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
+        if tab_id is None:
+            # Only an operation that names the target's tab can be in the way, or
+            # one that still runs after its answer was given up on.
+            if self._named_tab_requests or self._timed_out:
+                timeout += TAB_WAIT_SECONDS
+            return await self.request(command, params, timeout_seconds=timeout)
+        self._named_tab_requests += 1
+        try:
+            return await self.request(
+                command,
+                {**params, "tabId": tab_id},
+                timeout_seconds=timeout + TAB_WAIT_SECONDS,
+            )
+        finally:
+            self._named_tab_requests -= 1
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -101,7 +143,7 @@ class BrowserConnection:
             return await asyncio.wait_for(
                 future,
                 timeout=(
-                    self._timeout_seconds
+                    self.command_timeout_seconds
                     if timeout_seconds is None
                     else timeout_seconds
                 ),
@@ -141,10 +183,11 @@ class BrowserConnection:
         if message.get("ok") is True:
             future.set_result(message.get("result"))
         else:
+            detail = str(message.get("error", "Extension command failed"))
             future.set_exception(
-                ExtensionCommandError(
-                    str(message.get("error", "Extension command failed"))
-                )
+                ExtensionBusyError(detail)
+                if detail.startswith("Busy: ")
+                else ExtensionCommandError(detail)
             )
         return None
 
@@ -288,31 +331,44 @@ class BrowserController:
     def _connection(self, browser_id: str | None) -> BrowserConnection:
         return self._hub.resolve(browser_id)
 
+    def resolve_browser_id(self, browser_id: str | None) -> str:
+        return self._connection(browser_id).browser_id
+
+    def supports_named_tabs(self, browser_id: str | None) -> bool:
+        """Whether the browser's extension runs operations on named tabs."""
+        try:
+            return self._connection(browser_id).supports(0, 7, 0)
+        except ExtensionUnavailableError:
+            return False
+
     @staticmethod
-    def _require_extension_03(connection: BrowserConnection) -> None:
-        match = re.fullmatch(
-            r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?", connection.extension_version
-        )
-        version = tuple(int(part) for part in match.groups()) if match else None
-        if version is None or version < (0, 3, 0):
+    def _require_extension(
+        connection: BrowserConnection, minor: int, what: str = "This tool requires"
+    ) -> None:
+        if not connection.supports(0, minor, 0):
             raise ExtensionCommandError(
-                "This tool requires Chrome Bridge extension 0.3.0 or newer; "
+                f"{what} Chrome Bridge extension 0.{minor}.0 or newer; "
                 f"connected extension is {connection.extension_version!r}. Upgrade the "
                 "Chrome extension and retry with the same browser_id."
             )
 
-    @staticmethod
-    def _require_extension_04(connection: BrowserConnection) -> None:
-        match = re.fullmatch(
-            r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?", connection.extension_version
-        )
-        version = tuple(int(part) for part in match.groups()) if match else None
-        if version is None or version < (0, 4, 0):
-            raise ExtensionCommandError(
-                "This tool requires Chrome Bridge extension 0.4.0 or newer; "
-                f"connected extension is {connection.extension_version!r}. Upgrade the "
-                "Chrome extension and retry with the same browser_id."
-            )
+    def _page_connection(
+        self, browser_id: str | None, tab_id: int | None
+    ) -> BrowserConnection:
+        connection = self._connection(browser_id)
+        if tab_id is not None:
+            if isinstance(tab_id, bool) or not isinstance(tab_id, int) or tab_id < 0:
+                raise ValueError("tab_id must be returned by browser_tabs")
+            self._require_extension(connection, 7, "tab_id requires")
+        return connection
+
+    def _target_params(
+        self, connection: BrowserConnection, set_target: bool
+    ) -> dict[str, Any]:
+        if set_target:
+            return {}
+        self._require_extension(connection, 7, "set_target=false requires")
+        return {"setTarget": False}
 
     @staticmethod
     def _with_browser_id(
@@ -355,11 +411,12 @@ class BrowserController:
         params: dict[str, Any],
         connection: BrowserConnection,
         video_filename: str | None,
+        tab_id: int | None,
     ) -> dict[str, Any]:
         if video_filename is not None:
             _validate_recording_filename(video_filename)
             params["videoFilename"] = video_filename
-        result = await connection.request(command, params)
+        result = await connection.page_request(command, params, tab_id=tab_id)
         if _is_dialog_result(result):
             return self._with_browser_id(result, connection)
         if video_filename is not None:
@@ -390,12 +447,23 @@ class BrowserController:
         return [self._with_browser_id(tab, connection) for tab in result]
 
     async def open_tab(
-        self, url: str, active: bool, browser_id: str | None = None
+        self,
+        url: str,
+        active: bool,
+        browser_id: str | None = None,
+        set_target: bool = True,
     ) -> dict[str, Any]:
         if not _is_allowed_url(url):
             raise ValueError("url must use http://, https://, or be about:blank")
         connection = self._connection(browser_id)
-        result = await connection.request("tabs.open", {"url": url, "active": active})
+        result = await connection.request(
+            "tabs.open",
+            {
+                "url": url,
+                "active": active,
+                **self._target_params(connection, set_target),
+            },
+        )
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.open returned an invalid response")
         return self._with_browser_id(result, connection)
@@ -404,7 +472,13 @@ class BrowserController:
         self, tab_id: int, browser_id: str | None = None
     ) -> dict[str, Any]:
         connection = self._connection(browser_id)
-        result = await connection.request("tabs.close", {"tabId": tab_id})
+        # The extension lets a running operation in the tab finish first.
+        result = await connection.request(
+            "tabs.close",
+            {"tabId": tab_id},
+            timeout_seconds=connection.command_timeout_seconds
+            + (TAB_WAIT_SECONDS if connection.supports(0, 7, 0) else 0),
+        )
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.close returned an invalid response")
         return self._with_browser_id(result, connection)
@@ -419,17 +493,22 @@ class BrowserController:
         return self._with_browser_id(result, connection)
 
     async def activate_tab(
-        self, tab_id: int, browser_id: str | None = None
+        self, tab_id: int, browser_id: str | None = None, set_target: bool = True
     ) -> dict[str, Any]:
         connection = self._connection(browser_id)
-        result = await connection.request("tabs.activate", {"tabId": tab_id})
+        result = await connection.request(
+            "tabs.activate",
+            {"tabId": tab_id, **self._target_params(connection, set_target)},
+        )
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.activate returned an invalid response")
         return self._with_browser_id(result, connection)
 
-    async def snapshot(self, browser_id: str | None = None) -> dict[str, Any]:
-        connection = self._connection(browser_id)
-        result = await connection.request("page.snapshot", {})
+    async def snapshot(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> dict[str, Any]:
+        connection = self._page_connection(browser_id, tab_id)
+        result = await connection.page_request("page.snapshot", {}, tab_id=tab_id)
         if not _is_page_state_result(result):
             raise ExtensionCommandError("page.snapshot returned an invalid response")
         return self._with_browser_id(result, connection)
@@ -440,6 +519,7 @@ class BrowserController:
         action: str,
         prompt_text: str | None = None,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if not re.fullmatch(r"s[0-9]+d1", dialog_ref):
             raise ValueError("dialog_ref must be returned by browser_snapshot")
@@ -447,15 +527,15 @@ class BrowserController:
             raise ValueError("action must be accept or dismiss")
         if prompt_text is not None and not isinstance(prompt_text, str):
             raise ValueError("prompt_text must be a string or null")
-        connection = self._connection(browser_id)
-        self._require_extension_04(connection)
+        connection = self._page_connection(browser_id, tab_id)
+        self._require_extension(connection, 4)
         params: dict[str, Any] = {"dialogRef": dialog_ref, "action": action}
         if prompt_text is not None:
             params["promptText"] = prompt_text
         # A retained download operation can legitimately consume its original
         # 60-second deadline after the dialog response resumes it.
-        result = await connection.request(
-            "page.dialogRespond", params, timeout_seconds=65
+        result = await connection.page_request(
+            "page.dialogRespond", params, tab_id=tab_id, timeout_seconds=65
         )
         if not _is_page_state_result(result):
             raise ExtensionCommandError(
@@ -469,17 +549,19 @@ class BrowserController:
         ref: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if not element.strip():
             raise ValueError("element must be a non-empty description")
         if not ref.strip():
             raise ValueError("ref must be returned by browser_snapshot")
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.click",
             {"element": element, "ref": ref},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def hover(
@@ -488,14 +570,16 @@ class BrowserController:
         ref: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(element, ref)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.hover",
             {"element": element, "ref": ref},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def drag(
@@ -506,10 +590,11 @@ class BrowserController:
         end_ref: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(start_element, start_ref)
         _validate_element_ref(end_element, end_ref)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.drag",
             {
@@ -520,6 +605,7 @@ class BrowserController:
             },
             connection,
             video_filename,
+            tab_id,
         )
 
     async def upload_files(
@@ -529,15 +615,17 @@ class BrowserController:
         paths: list[str],
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(element, ref)
         resolved_paths = _validate_upload_paths(paths)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.uploadFile",
             {"element": element, "ref": ref, "paths": resolved_paths},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def type_text(
@@ -548,14 +636,16 @@ class BrowserController:
         submit: bool,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(element, ref)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.type",
             {"element": element, "ref": ref, "text": text, "submit": submit},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def select_option(
@@ -565,16 +655,18 @@ class BrowserController:
         values: list[str],
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(element, ref)
         if not values:
             raise ValueError("values must contain at least one option value")
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
             "page.selectOption",
             {"element": element, "ref": ref, "values": values},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def press_key(
@@ -582,8 +674,9 @@ class BrowserController:
         key: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> str | dict[str, Any]:
-        result = await self.press_key_result(key, browser_id, video_filename)
+        result = await self.press_key_result(key, browser_id, video_filename, tab_id)
         if _is_dialog_result(result):
             return result
         completion = f"Pressed key {key}"
@@ -599,16 +692,17 @@ class BrowserController:
         key: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if not key.strip():
             raise ValueError("key must be a non-empty key name or character")
         if video_filename is not None:
             _validate_recording_filename(video_filename)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         params = {"key": key}
         if video_filename is not None:
             params["videoFilename"] = video_filename
-        result = await connection.request("page.pressKey", params)
+        result = await connection.page_request("page.pressKey", params, tab_id=tab_id)
         if _is_dialog_result(result):
             return self._with_browser_id(result, connection)
         if video_filename is not None:
@@ -642,32 +736,35 @@ class BrowserController:
         url: str,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if not _is_http_url(url):
             raise ValueError("url must use http:// or https://")
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
-            "page.navigate", {"url": url}, connection, video_filename
+            "page.navigate", {"url": url}, connection, video_filename, tab_id
         )
 
     async def go_back(
         self,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
-            "page.goBack", {}, connection, video_filename
+            "page.goBack", {}, connection, video_filename, tab_id
         )
 
     async def go_forward(
         self,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         return await self._snapshot_operation(
-            "page.goForward", {}, connection, video_filename
+            "page.goForward", {}, connection, video_filename, tab_id
         )
 
     async def wait(
@@ -675,8 +772,9 @@ class BrowserController:
         time: float,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> str | dict[str, Any]:
-        result = await self.wait_result(time, browser_id, video_filename)
+        result = await self.wait_result(time, browser_id, video_filename, tab_id)
         if _is_dialog_result(result):
             return result
         completion = f"Waited for {time:g} seconds"
@@ -692,6 +790,7 @@ class BrowserController:
         time: float,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if (
             isinstance(time, bool)
@@ -703,11 +802,11 @@ class BrowserController:
             raise ValueError("time must be between 0 and 10 seconds")
         if video_filename is not None:
             _validate_recording_filename(video_filename)
-        connection = self._connection(browser_id)
+        connection = self._page_connection(browser_id, tab_id)
         params: dict[str, Any] = {"time": time}
         if video_filename is not None:
             params["videoFilename"] = video_filename
-        result = await connection.request("page.wait", params)
+        result = await connection.page_request("page.wait", params, tab_id=tab_id)
         if _is_dialog_result(result):
             return self._with_browser_id(result, connection)
         if video_filename is not None:
@@ -743,6 +842,7 @@ class BrowserController:
         timeout: float = 10,
         browser_id: str | None = None,
         video_filename: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must contain non-whitespace characters")
@@ -756,13 +856,14 @@ class BrowserController:
             or timeout > 10
         ):
             raise ValueError("timeout must be between 0 and 10 seconds")
-        connection = self._connection(browser_id)
-        self._require_extension_03(connection)
+        connection = self._page_connection(browser_id, tab_id)
+        self._require_extension(connection, 3)
         return await self._snapshot_operation(
             "page.waitFor",
             {"text": text, "state": state, "timeout": timeout},
             connection,
             video_filename,
+            tab_id,
         )
 
     async def download_file(
@@ -771,6 +872,7 @@ class BrowserController:
         ref: str,
         timeout: float = 10,
         browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_element_ref(element, ref)
         if (
@@ -781,11 +883,12 @@ class BrowserController:
             or timeout > 60
         ):
             raise ValueError("timeout must be between 0.1 and 60 seconds")
-        connection = self._connection(browser_id)
-        self._require_extension_03(connection)
-        result = await connection.request(
+        connection = self._page_connection(browser_id, tab_id)
+        self._require_extension(connection, 3)
+        result = await connection.page_request(
             "page.downloadFile",
             {"element": element, "ref": ref, "timeout": timeout},
+            tab_id=tab_id,
             timeout_seconds=timeout + 5,
         )
         if _is_dialog_result(result):
@@ -805,7 +908,11 @@ class BrowserController:
         }
 
     async def record_video(
-        self, filename: str, duration: float, browser_id: str | None = None
+        self,
+        filename: str,
+        duration: float,
+        browser_id: str | None = None,
+        tab_id: int | None = None,
     ) -> dict[str, Any]:
         _validate_recording_filename(filename)
         if (
@@ -816,21 +923,27 @@ class BrowserController:
             or duration > 10
         ):
             raise ValueError("duration must be between 0.5 and 10 seconds")
-        connection = self._connection(browser_id)
-        result = await connection.request(
-            "page.recordVideo", {"filename": filename, "duration": duration}
+        connection = self._page_connection(browser_id, tab_id)
+        result = await connection.page_request(
+            "page.recordVideo",
+            {"filename": filename, "duration": duration},
+            tab_id=tab_id,
         )
         if not _is_recording_result(result, requested_filename=filename):
             raise ExtensionCommandError("page.recordVideo returned an invalid response")
         return self._with_browser_id(result, connection)
 
-    async def screenshot(self, browser_id: str | None = None) -> bytes:
-        result = await self.screenshot_result(browser_id)
+    async def screenshot(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> bytes:
+        result = await self.screenshot_result(browser_id, tab_id)
         return base64.b64decode(result["data"], validate=True)
 
-    async def screenshot_result(self, browser_id: str | None = None) -> dict[str, Any]:
-        connection = self._connection(browser_id)
-        result = await connection.request("page.screenshot", {})
+    async def screenshot_result(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> dict[str, Any]:
+        connection = self._page_connection(browser_id, tab_id)
+        result = await connection.page_request("page.screenshot", {}, tab_id=tab_id)
         if not (
             isinstance(result, dict)
             and result.get("mimeType") == "image/png"
@@ -853,9 +966,11 @@ class BrowserController:
             raise ExtensionCommandError("page.screenshot did not return a PNG image")
         return self._with_browser_id(result, connection)
 
-    async def console_logs(self, browser_id: str | None = None) -> list[dict[str, Any]]:
-        connection = self._connection(browser_id)
-        result = await connection.request("page.getConsoleLogs", {})
+    async def console_logs(
+        self, browser_id: str | None = None, tab_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        connection = self._page_connection(browser_id, tab_id)
+        result = await connection.page_request("page.getConsoleLogs", {}, tab_id=tab_id)
         if not isinstance(result, list) or len(result) > 100:
             raise ExtensionCommandError(
                 "page.getConsoleLogs returned an invalid response"

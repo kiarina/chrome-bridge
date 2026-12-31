@@ -135,3 +135,56 @@ async def test_cancelled_session_after_grant_releases_lease() -> None:
         timeout_seconds=0.1,
     )
     await coordinator.release_session(replacement.session_id, replacement.token)
+
+
+async def test_named_tabs_overlap_and_one_tab_keeps_order() -> None:
+    coordinator = OperationCoordinator()
+    order: list[str] = []
+
+    async def run(name: str, tab: int) -> None:
+        async with coordinator.tab_call(("browser", tab), 1):
+            order.append(f"{name}:start")
+            await asyncio.sleep(0.01)
+            order.append(f"{name}:end")
+
+    await asyncio.gather(run("a", 1), run("b", 1), run("c", 2))
+    assert order.index("c:start") < order.index("a:end")
+    assert order.index("a:end") < order.index("b:start")
+    assert not coordinator.busy
+    assert coordinator._tab_locks == {}
+
+
+async def test_named_tabs_run_beside_a_session_and_the_shared_lane() -> None:
+    coordinator = OperationCoordinator()
+    lease = await coordinator.acquire_session(
+        idle_ttl_seconds=10, max_lifetime_seconds=10, timeout_seconds=1
+    )
+    async with coordinator.session_call(lease.session_id, lease.token):
+        await coordinator.require_session(lease.session_id, lease.token)
+        async with coordinator.tab_call(("browser", 1), 0.05):
+            pass
+        async with coordinator.unshared_call():
+            pass
+    with pytest.raises(SessionNotFoundError):
+        await coordinator.require_session("unknown", lease.token)
+
+
+async def test_a_busy_tab_gives_up_and_leaves_the_queue_intact() -> None:
+    coordinator = OperationCoordinator()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with coordinator.tab_call(1, 1):
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    await asyncio.sleep(0)
+    with pytest.raises(CoordinatorBusyError, match="Nothing was sent"):
+        async with coordinator.tab_call(1, 0.01):
+            raise AssertionError("must not run")
+    assert coordinator.busy
+    release.set()
+    await holder
+    async with coordinator.tab_call(1, 0.01):
+        pass
+    assert coordinator._tab_locks == {}

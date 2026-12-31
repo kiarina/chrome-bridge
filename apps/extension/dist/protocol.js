@@ -14,22 +14,30 @@ var protocol_v1_schema_default = {
       properties: {},
       additionalProperties: false
     },
-    recordedEmptyParams: {
+    tabId: { type: "integer", minimum: 0 },
+    pageParams: {
+      type: "object",
+      properties: { tabId: { $ref: "#/$defs/tabId" } },
+      additionalProperties: false
+    },
+    recordedPageParams: {
       type: "object",
       properties: {
+        tabId: { $ref: "#/$defs/tabId" },
         videoFilename: { $ref: "#/$defs/recordingFilename" }
       },
       additionalProperties: false
     },
     tabIdParams: {
       type: "object",
-      properties: { tabId: { type: "integer", minimum: 0 } },
+      properties: { tabId: { $ref: "#/$defs/tabId" } },
       required: ["tabId"],
       additionalProperties: false
     },
     elementParams: {
       type: "object",
       properties: {
+        tabId: { $ref: "#/$defs/tabId" },
         element: { type: "string", minLength: 1 },
         ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" }
       },
@@ -39,6 +47,7 @@ var protocol_v1_schema_default = {
     recordedElementParams: {
       type: "object",
       properties: {
+        tabId: { $ref: "#/$defs/tabId" },
         element: { type: "string", minLength: 1 },
         ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" },
         videoFilename: { $ref: "#/$defs/recordingFilename" }
@@ -49,6 +58,7 @@ var protocol_v1_schema_default = {
     uploadParams: {
       type: "object",
       properties: {
+        tabId: { $ref: "#/$defs/tabId" },
         element: { type: "string", minLength: 1 },
         ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" },
         paths: {
@@ -70,6 +80,7 @@ var protocol_v1_schema_default = {
     recordVideoParams: {
       type: "object",
       properties: {
+        tabId: { $ref: "#/$defs/tabId" },
         filename: { $ref: "#/$defs/recordingFilename" },
         duration: {
           type: "number",
@@ -126,6 +137,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   dialogRef: { type: "string", pattern: "^s[0-9]+d1$" },
                   action: { enum: ["accept", "dismiss"] },
                   promptText: { type: "string" }
@@ -156,7 +168,8 @@ var protocol_v1_schema_default = {
                 type: "object",
                 properties: {
                   url: { type: "string", minLength: 1 },
-                  active: { type: "boolean" }
+                  active: { type: "boolean" },
+                  setTarget: { type: "boolean" }
                 },
                 required: ["url", "active"],
                 additionalProperties: false
@@ -167,12 +180,31 @@ var protocol_v1_schema_default = {
         {
           if: {
             properties: {
-              type: { enum: ["tabs.close", "tabs.select", "tabs.activate"] }
+              type: { enum: ["tabs.close", "tabs.select"] }
             },
             required: ["type"]
           },
           then: {
             properties: { params: { $ref: "#/$defs/tabIdParams" } }
+          }
+        },
+        {
+          if: {
+            properties: { type: { const: "tabs.activate" } },
+            required: ["type"]
+          },
+          then: {
+            properties: {
+              params: {
+                type: "object",
+                properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
+                  setTarget: { type: "boolean" }
+                },
+                required: ["tabId"],
+                additionalProperties: false
+              }
+            }
           }
         },
         {
@@ -189,7 +221,7 @@ var protocol_v1_schema_default = {
             required: ["type"]
           },
           then: {
-            properties: { params: { $ref: "#/$defs/emptyParams" } }
+            properties: { params: { $ref: "#/$defs/pageParams" } }
           }
         },
         {
@@ -200,7 +232,7 @@ var protocol_v1_schema_default = {
             required: ["type"]
           },
           then: {
-            properties: { params: { $ref: "#/$defs/recordedEmptyParams" } }
+            properties: { params: { $ref: "#/$defs/recordedPageParams" } }
           }
         },
         {
@@ -240,6 +272,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   startElement: { type: "string", minLength: 1 },
                   startRef: {
                     type: "string",
@@ -270,6 +303,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   element: { type: "string", minLength: 1 },
                   ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" },
                   text: { type: "string" },
@@ -292,6 +326,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   element: { type: "string", minLength: 1 },
                   ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" },
                   values: {
@@ -317,6 +352,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   key: { type: "string", minLength: 1 },
                   videoFilename: { $ref: "#/$defs/recordingFilename" }
                 },
@@ -336,6 +372,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   url: { type: "string", minLength: 1 },
                   videoFilename: { $ref: "#/$defs/recordingFilename" }
                 },
@@ -355,6 +392,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   time: { type: "number", minimum: 0, maximum: 10 },
                   videoFilename: { $ref: "#/$defs/recordingFilename" }
                 },
@@ -374,6 +412,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   text: { type: "string", minLength: 1 },
                   state: { enum: ["visible", "hidden"] },
                   timeout: { type: "number", minimum: 0, maximum: 10 },
@@ -395,6 +434,7 @@ var protocol_v1_schema_default = {
               params: {
                 type: "object",
                 properties: {
+                  tabId: { $ref: "#/$defs/tabId" },
                   element: { type: "string", minLength: 1 },
                   ref: { type: "string", pattern: "^s[0-9]+e[0-9]+$" },
                   timeout: { type: "number", minimum: 0.1, maximum: 60 }

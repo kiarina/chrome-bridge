@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  EXTENSION_VERSION,
   connectMcp,
   launchProfile,
   prepareExtensionArtifact,
@@ -17,9 +18,6 @@ import {
   waitFor,
 } from "./harness.js";
 
-const { version: EXTENSION_VERSION } = JSON.parse(
-  await readFile(new URL("../manifest.json", import.meta.url), "utf8"),
-);
 
 test("stays quietly disconnected until the server starts", async () => {
   const profiles = [];

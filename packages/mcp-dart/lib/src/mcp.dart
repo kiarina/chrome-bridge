@@ -108,8 +108,13 @@ class McpEndpoint {
       };
     }
     try {
-      final r = await _coordinator.singleCall(
-        () => callMcpTool(_controller, name, arguments),
+      final parsed = parseArguments(name, arguments);
+      final r = await runInLane(
+        _coordinator,
+        _controller,
+        name,
+        parsed,
+        () => callMcpTool(_controller, name, parsed),
         timeout: operationWait,
       );
       if (r.image != null) {

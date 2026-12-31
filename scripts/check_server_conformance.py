@@ -90,6 +90,34 @@ ANSWERS: dict[str, Any] = {
         "snapshot": SNAPSHOT,
     },
 }
+PAGE_TOOLS: list[tuple[str, dict[str, Any]]] = [
+    ("browser_snapshot", {}),
+    ("browser_dialog_respond", {"dialog_ref": "s7d1", "action": "accept"}),
+    ("browser_click", {"element": "Save", "ref": "s3e1"}),
+    ("browser_hover", {"element": "Save", "ref": "s3e1"}),
+    (
+        "browser_drag",
+        {
+            "startElement": "Card",
+            "startRef": "s3e1",
+            "endElement": "Done",
+            "endRef": "s3e2",
+        },
+    ),
+    ("browser_upload_file", {"element": "F", "ref": "s3e1", "paths": [__file__]}),
+    ("browser_type", {"element": "N", "ref": "s3e1", "text": "x", "submit": True}),
+    ("browser_select_option", {"element": "C", "ref": "s3e1", "values": ["x"]}),
+    ("browser_press_key", {"key": "Enter"}),
+    ("browser_navigate", {"url": "https://example.test/next"}),
+    ("browser_go_back", {}),
+    ("browser_go_forward", {}),
+    ("browser_wait", {"time": 0.5}),
+    ("browser_wait_for", {"text": "Saved"}),
+    ("browser_download_file", {"element": "Export", "ref": "s3e1"}),
+    ("browser_record_video", {"filename": "x.webm", "duration": 1}),
+    ("browser_screenshot", {}),
+    ("browser_get_console_logs", {}),
+]
 HEADERS = {
     "accept": "application/json, text/event-stream",
     "content-type": "application/json",
@@ -130,7 +158,9 @@ async def start(name: str) -> tuple[asyncio.subprocess.Process, str]:
             return process, ready["httpUrl"]
 
 
-async def fake_extension(url: str, connected: asyncio.Event) -> None:
+async def fake_extension(
+    url: str, connected: asyncio.Event, received: list[Any]
+) -> None:
     async with websockets.connect(
         url.replace("http://", "ws://") + "/extension",
         origin="chrome-extension://abcdefghijklmnop",
@@ -140,26 +170,38 @@ async def fake_extension(url: str, connected: asyncio.Event) -> None:
                 {
                     "type": "hello",
                     "protocolVersion": 2,
-                    "extensionVersion": "0.5.0",
+                    "extensionVersion": "0.7.0",
                     "browserId": BROWSER_ID,
                     "browserLabel": "Work",
                 }
             )
         )
         connected.set()
-        async for raw in socket:
-            message = json.loads(raw)
+
+        async def respond(message: dict[str, Any]) -> None:
             answer = ANSWERS.get(
                 message["type"], ("error", f"unknown {message['type']}")
             )
-            if message["type"] == "page.wait" and message["params"].get("time") == 2:
+            params = message["params"]
+            if message["type"] == "page.wait" and params.get("time") == 2:
                 await asyncio.sleep(3)  # longer than the command timeout
+            if message["type"] == "page.wait" and params.get("time") == 1.5:
+                await asyncio.sleep(1.5)
+                answer = {"waited": True, "time": 1.5}
+            if params.get("tabId") == 9:
+                answer = ("error", "Busy: tab 9 is in use by another operation.")
             if isinstance(answer, tuple) and answer[0] == "error":
                 reply = {"id": message["id"], "ok": False, "error": answer[1]}
             else:
                 result = answer[1] if isinstance(answer, tuple) else answer
                 reply = {"id": message["id"], "ok": True, "result": result}
             await socket.send(json.dumps(reply))
+
+        answers = set()
+        async for raw in socket:
+            message = json.loads(raw)
+            received.append([message["type"], message["params"]])
+            answers.add(asyncio.create_task(respond(message)))
 
 
 async def scenario(url: str) -> list[Any]:
@@ -195,7 +237,8 @@ async def scenario(url: str) -> list[Any]:
         await get("/api/v1/meta")
         await tool("browser_tabs", {})
         connected = asyncio.Event()
-        extension = asyncio.create_task(fake_extension(url, connected))
+        received: list[Any] = []
+        extension = asyncio.create_task(fake_extension(url, connected, received))
         await connected.wait()
         await asyncio.sleep(0.2)
         await get("/health")
@@ -276,6 +319,11 @@ async def scenario(url: str) -> list[Any]:
             ("browser_record_video", {"filename": "../x.webm", "duration": 1}),
             ("browser_tabs", {"browser_id": "00000000-0000-4000-8000-000000000000"}),
             ("browser_nope", {}),
+            *[(name, {**arguments, "tab_id": 5}) for name, arguments in PAGE_TOOLS],
+            ("browser_snapshot", {"tab_id": -1}),
+            ("browser_snapshot", {"tab_id": 9}),
+            ("browser_tab_open", {"active": False, "set_target": False}),
+            ("browser_tab_activate", {"tab_id": 2, "set_target": False}),
         ]:
             await tool(name, arguments)
         out.append(["NOTE", "argument validation"])
@@ -315,8 +363,40 @@ async def scenario(url: str) -> list[Any]:
             "x-chrome-bridge-session": lease["sessionId"],
         }
         await call("browser_tabs", {}, headers=auth)
-        await call("browser_tabs", {})  # busy: another client while the session holds
-        await tool("browser_tabs", {})
+        # Busy: another client on the shared target while the session holds it.
+        await call("browser_snapshot", {})
+        await tool("browser_snapshot", {})
+        await tool("browser_tab_select", {"tab_id": 2})
+        # Beside it: what names its tab or only looks.
+        await call("browser_tabs", {})
+        await call("browser_snapshot", {"tab_id": 5})
+        await call("browser_snapshot", {"tab_id": 5}, headers=auth)
+        await call("browser_snapshot", {"tab_id": 9})
+        await tool("browser_tab_open", {"set_target": False})
+        await tool("browser_tab_close", {"tab_id": 5})
+        await call(
+            "browser_snapshot",
+            {"tab_id": 5},
+            headers={**auth, "authorization": "Bearer wrong"},
+        )
+
+        # One tab at a time, different tabs at once (the operation wait is 1 s).
+        started = asyncio.get_running_loop().time()
+        waits = await asyncio.gather(
+            *[
+                http.post(
+                    "/api/v1/call",
+                    json={
+                        "method": "browser_wait",
+                        "arguments": {"time": 1.5, "tab_id": tab_id},
+                    },
+                )
+                for tab_id in (5, 6, 5)
+            ]
+        )
+        out.append(["TABS", sorted(json.dumps(_body(r)) for r in waits)])
+        took = asyncio.get_running_loop().time() - started
+        out.append(["TABS", "at once", took < 2.5])
         await call(
             "browser_tabs", {}, headers={**auth, "authorization": "Bearer wrong"}
         )
@@ -364,6 +444,10 @@ async def scenario(url: str) -> list[Any]:
                 "browser_id": "11111111-2222-4333-8444-555555555555",
             },
         )
+        old = {"browser_id": "11111111-2222-4333-8444-555555555555"}
+        await tool("browser_snapshot", {"tab_id": 5, **old})
+        await tool("browser_tab_open", {"set_target": False, **old})
+        await call("browser_snapshot", {"tab_id": 5, "browser_id": BROWSER_ID})
         await second.close()
 
         # Protocol checks: a bad hello and a bad runtime message close the socket.
@@ -435,6 +519,8 @@ async def scenario(url: str) -> list[Any]:
         await get("/health")
         await call("browser_tabs", {})
         extension.cancel()
+        # What the extension was asked, in order where calls did not overlap.
+        out.append(["COMMANDS", received])
     return out
 
 

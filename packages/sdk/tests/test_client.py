@@ -589,3 +589,43 @@ async def test_call_transport_failure_is_not_retried(
         with pytest.raises(OperationOutcomeUnknownError):
             await session.browser_instances()
     assert call_count == 1
+
+
+async def test_tab_id_and_set_target_are_sent_only_when_given(
+    direct_api: list[dict[str, Any]],
+) -> None:
+    def arguments() -> dict[str, Any]:
+        return direct_api[-1]["arguments"]
+
+    async with ChromeBridge().session() as session:
+        await session.browser_tab_open(active=False, set_target=False)
+        assert arguments()["set_target"] is False
+        await session.browser_tab_open()
+        assert "set_target" not in arguments()
+        await session.browser_tab_activate(7, set_target=False)
+        assert arguments()["set_target"] is False
+        operations = [
+            (session.browser_snapshot, ()),
+            (session.browser_dialog_respond, ("s5d1", "accept")),
+            (session.browser_click, ("Save", "s3e1")),
+            (session.browser_hover, ("Save", "s3e1")),
+            (session.browser_drag, ("Card", "s3e1", "Column", "s3e2")),
+            (session.browser_upload_file, ("File", "s3e1", ["/tmp/a"])),
+            (session.browser_type, ("Name", "s3e1", "x")),
+            (session.browser_select_option, ("Color", "s3e1", ["x"])),
+            (session.browser_press_key, ("Enter",)),
+            (session.browser_navigate, ("https://example.test/",)),
+            (session.browser_go_back, ()),
+            (session.browser_go_forward, ()),
+            (session.browser_wait, (0.5,)),
+            (session.browser_wait_for, ("Ready",)),
+            (session.browser_download_file, ("Export", "s3e1")),
+            (session.browser_record_video, ("a.webm", 1)),
+            (session.browser_screenshot, ()),
+            (session.browser_get_console_logs, ()),
+        ]
+        for operation, positional in operations:
+            await operation(*positional)
+            assert "tab_id" not in arguments(), operation.__name__
+            await operation(*positional, tab_id=7)
+            assert arguments()["tab_id"] == 7, operation.__name__

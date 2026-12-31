@@ -17,8 +17,14 @@ final class ExtensionUnavailableError extends ChromeBridgeException {
 
 /// The extension rejected a command, timed out, or answered something invalid
 /// (502, `extension_command_failed`).
-final class ExtensionCommandError extends ChromeBridgeException {
+base class ExtensionCommandError extends ChromeBridgeException {
   const ExtensionCommandError(super.message);
+}
+
+/// The extension gave up waiting for a tab another operation uses, and sent
+/// nothing (409, `busy`, retryable).
+final class ExtensionBusyError extends ExtensionCommandError {
+  const ExtensionBusyError(super.message);
 }
 
 /// An argument is invalid (400, `invalid_argument`).

@@ -34,6 +34,10 @@ const MAX_RECONNECT_DELAY_MS = 30_000;
 const RECONNECT_ALARM_NAME = "chrome-bridge-connection-retry";
 const TARGET_TAB_KEY = "targetTabId";
 const OPERATING_KEY_PREFIX = "operating:";
+const IN_USE_KEY_PREFIX = "inUse:";
+const IN_USE_ALARM_NAME = "chrome-bridge-tabs-in-use";
+// How long a tab named by an operation keeps its title mark after the last one.
+const IN_USE_MS = 5 * 60_000;
 const SNAPSHOT_GENERATION_KEY = "snapshotGeneration";
 const REF_EPOCH_KEY_PREFIX = "refEpoch:";
 const RETAINED_DIALOG_KEY_PREFIX = "retainedDialog:";
@@ -161,7 +165,7 @@ async function ensureNavigationTarget() {
 
 async function handleTabRemoved(tabId) {
   await clearRefEpoch(tabId);
-  await chrome.storage.session.remove(operatingKey(tabId));
+  await chrome.storage.session.remove([operatingKey(tabId), inUseKey(tabId)]);
   await clearTargetTabIfClosed(tabId);
   await discardRetainedDialog(tabId);
 }
@@ -170,13 +174,49 @@ function operatingKey(tabId) {
   return `${OPERATING_KEY_PREFIX}${tabId}`;
 }
 
+function inUseKey(tabId) {
+  return `${IN_USE_KEY_PREFIX}${tabId}`;
+}
+
 async function agentUiStateForTab(tabId) {
   const stored = await chrome.storage.session.get([
     TARGET_TAB_KEY,
     operatingKey(tabId),
+    inUseKey(tabId),
   ]);
   if (stored[operatingKey(tabId)]) return "operating";
-  return stored[TARGET_TAB_KEY] === tabId ? "target" : "off";
+  return stored[TARGET_TAB_KEY] === tabId || isInUse(stored[inUseKey(tabId)])
+    ? "target"
+    : "off";
+}
+
+function isInUse(lastUsedAt) {
+  return Number.isFinite(lastUsedAt) && Date.now() - lastUsedAt < IN_USE_MS;
+}
+
+async function markInUse(tabId) {
+  await chrome.storage.session.set({ [inUseKey(tabId)]: Date.now() });
+  if (!(await chrome.alarms.get(IN_USE_ALARM_NAME))) {
+    await chrome.alarms.create(IN_USE_ALARM_NAME, { when: Date.now() + IN_USE_MS });
+  }
+}
+
+// Takes the marks off the tabs nothing used for a while.
+async function sweepTabsInUse() {
+  const stored = await chrome.storage.session.get(null);
+  let nextExpiry = Infinity;
+  for (const [key, lastUsedAt] of Object.entries(stored)) {
+    if (!key.startsWith(IN_USE_KEY_PREFIX)) continue;
+    if (isInUse(lastUsedAt)) {
+      nextExpiry = Math.min(nextExpiry, lastUsedAt + IN_USE_MS);
+      continue;
+    }
+    await chrome.storage.session.remove(key);
+    await syncAgentUiForTab(Number(key.slice(IN_USE_KEY_PREFIX.length)));
+  }
+  if (Number.isFinite(nextExpiry)) {
+    await chrome.alarms.create(IN_USE_ALARM_NAME, { when: nextExpiry });
+  }
 }
 
 async function syncAgentUiForTab(tabId) {
@@ -198,12 +238,14 @@ async function syncAgentUiForTab(tabId) {
   }
 }
 
-async function beginOperating(tabId) {
+async function beginOperating({ tabId, named }) {
+  if (named) await markInUse(tabId);
   await chrome.storage.session.set({ [operatingKey(tabId)]: true });
   await syncAgentUiForTab(tabId);
 }
 
-async function finishOperating(tabId, syncUi = true) {
+async function finishOperating({ tabId, named }, syncUi = true) {
+  if (named) await markInUse(tabId);
   await chrome.storage.session.remove(operatingKey(tabId));
   if (!syncUi) return;
   await syncAgentUiForTab(tabId);
@@ -280,6 +322,8 @@ function nextSnapshotGeneration() {
 
 // The page an operation works on, decided once when it starts.
 //   tabId     its tab
+//   named     whether the command named the tab; otherwise it is the shared
+//             target, and the operation fails when the target changes
 //   deadline  until when it may wait for something another operation uses
 async function sharedPage({ ensureTarget = false } = {}) {
   if (ensureTarget) await ensureNavigationTarget();
@@ -289,10 +333,32 @@ async function sharedPage({ ensureTarget = false } = {}) {
       "Target tab is not selected. Call browser_tab_select with a tab ID first.",
     );
   }
-  return { tabId, deadline: Date.now() + TAB_WAIT_MS };
+  return { tabId, named: false, deadline: Date.now() + TAB_WAIT_MS };
 }
 
-async function runPageOperation(operation, { ensureTarget = false } = {}) {
+async function namedPage(tabId) {
+  await requireTab(tabId);
+  return { tabId, named: true, deadline: Date.now() + TAB_WAIT_MS };
+}
+
+async function requireTab(tabId) {
+  try {
+    await chrome.tabs.get(requireTabId(tabId));
+  } catch {
+    throw new Error(
+      `Tab ${tabId} does not exist or was closed. Call browser_tabs for the current tabs.`,
+    );
+  }
+}
+
+async function runPageOperation(
+  params,
+  operation,
+  { ensureTarget = false } = {},
+) {
+  if (params.tabId !== undefined) {
+    return runInTab(await namedPage(params.tabId), operation);
+  }
   const release = await sharedLane.acquire("the target tab");
   try {
     // With no target (an extension reload clears it) the dialog left behind
@@ -308,11 +374,11 @@ function runInTab(page, operation) {
   const { tabId } = page;
   return tabLanes.run(tabId, `tab ${tabId}`, page.deadline, async () => {
     if (await hasRetainedDialog(tabId)) throw new DialogOpenError();
-    await beginOperating(tabId);
+    await beginOperating(page);
     try {
       return await operation(page);
     } finally {
-      await finishOperating(tabId, !retainedDialogs.has(tabId));
+      await finishOperating(page, !retainedDialogs.has(tabId));
     }
   });
 }
@@ -367,14 +433,17 @@ async function sharedDialogTabId() {
   if (targetTabId !== null) {
     return (await hasRetainedDialog(targetTabId)) ? targetTabId : null;
   }
-  return (await getRetainedDialogMarkers())[0]?.tabId ?? null;
+  // The dialog of an operation that named its tab is not the target's.
+  const marker = (await getRetainedDialogMarkers()).find(({ named }) => !named);
+  return marker?.tabId ?? null;
 }
 
 async function persistRetainedDialogOperation(held, status = "active", reason) {
-  const { tabId } = held.page;
+  const { tabId, named } = held.page;
   await chrome.storage.local.set({
     [retainedDialogKey(tabId)]: {
       tabId,
+      named,
       state: held.state,
       status,
       ...(reason ? { reason } : {}),
@@ -440,6 +509,7 @@ async function retainedDialogState(tabId) {
   if (held && !held.terminalError) return held.state;
   const marker = (await getRetainedDialogMarker(tabId)) || {
     tabId,
+    named: held.page.named,
     state: held.state,
     status: "interrupted",
   };
@@ -467,8 +537,9 @@ async function recoverInterruptedDialogState(marker, liveOperation) {
   forgetRetainedDialog(liveOperation);
   liveOperation?.observer.cleanup();
   await clearRetainedDialogMarker(marker.tabId);
-  await setTargetTabId(marker.tabId);
-  return captureSnapshot(await sharedPage());
+  // An extension reload cleared the target the operation ran on.
+  if (!marker.named) await setTargetTabIfUnset(marker.tabId);
+  return captureSnapshot(await namedPage(marker.tabId));
 }
 
 function matchesDebuggee(source, debuggee) {
@@ -720,7 +791,9 @@ async function respondToBrowserDialog(params) {
   // A dialog ref is unique in the browser, so it finds its own tab.
   const held = DIALOG_REF_PATTERN.test(params.dialogRef)
     ? [...retainedDialogs.values()].find(
-        ({ state }) => state.dialog.ref === params.dialogRef,
+        ({ page, state }) =>
+          state.dialog.ref === params.dialogRef &&
+          (params.tabId === undefined || page.tabId === params.tabId),
       )
     : undefined;
   if (!held) throw new Error(`Stale browser dialog ref: ${params.dialogRef}`);
@@ -780,6 +853,7 @@ async function runOptionallyRecorded(page, params, operation, session) {
     tabId: page.tabId,
     filename: params.videoFilename,
     session,
+    deadline: page.deadline,
     operation: async (session, captureOperationFrame) => {
       await requirePage(page);
       return runWithRecordedOutcome(page, () =>
@@ -854,6 +928,10 @@ async function stopTimedOutNavigation(tabId) {
 
 // Fails when the operation's page is no longer the one it started on.
 async function requirePage(page) {
+  if (page.named) {
+    await requireTab(page.tabId);
+    return;
+  }
   if ((await getTargetTabId()) !== page.tabId) {
     throw new Error(
       "Target tab changed while the page operation was waiting to run",
@@ -864,7 +942,7 @@ async function requirePage(page) {
 async function pageWasLost(page) {
   try {
     await requirePage(page);
-    await chrome.tabs.get(page.tabId);
+    await requireTab(page.tabId);
     return false;
   } catch {
     return true;
@@ -2292,6 +2370,7 @@ async function closeForProtocolError(detail) {
 // An operation that a browser dialog may interrupt and a video may record.
 function runRecordedPageOperation(params, operation, options) {
   return runPageOperation(
+    params,
     (page) =>
       runDialogAware(page, (session) =>
         runOptionallyRecorded(
@@ -2319,15 +2398,26 @@ async function executeCommand(type, params) {
         url: params.url,
         active: params.active !== false,
       });
-      const targetedTab = await setTargetTabIfUnset(tab.id);
+      const targetedTab =
+        params.setTarget === false ? null : await setTargetTabIfUnset(tab.id);
       return summarizeTab(targetedTab || tab, targetedTab !== null);
     }
     case "tabs.close": {
       const tab = await chrome.tabs.get(requireTabId(params.tabId));
-      await chrome.tabs.remove(tab.id);
-      await clearTargetTabIfClosed(tab.id);
-      await discardRetainedDialog(tab.id);
-      return { closed: true, tabId: tab.id };
+      const close = async () => {
+        await chrome.tabs.remove(tab.id);
+        await clearTargetTabIfClosed(tab.id);
+        await discardRetainedDialog(tab.id);
+        return { closed: true, tabId: tab.id };
+      };
+      // Lets a running operation finish, but a stuck one cannot keep the tab open.
+      try {
+        const deadline = Date.now() + TAB_WAIT_MS;
+        return await tabLanes.run(tab.id, `tab ${tab.id}`, deadline, close);
+      } catch (error) {
+        if (error instanceof BusyError) return close();
+        throw error;
+      }
     }
     case "tabs.select": {
       if ((await sharedDialogTabId()) !== null) {
@@ -2339,22 +2429,39 @@ async function executeCommand(type, params) {
       return summarizeTab(tab, true);
     }
     case "tabs.activate": {
-      if ((await sharedDialogTabId()) !== null) {
+      const setTarget = params.setTarget !== false;
+      if (setTarget && (await sharedDialogTabId()) !== null) {
         throw new Error(
           "A browser dialog is open. Respond to it or close its target tab before activating another target.",
         );
       }
-      const selectedTab = await setTargetTabId(params.tabId);
-      const tab = await chrome.tabs.update(selectedTab.id, { active: true });
+      if (setTarget) await setTargetTabId(params.tabId);
+      const tab = await chrome.tabs.update(requireTabId(params.tabId), {
+        active: true,
+      });
       if (typeof tab.windowId === "number") {
         await chrome.windows.update(tab.windowId, { focused: true });
       }
-      return summarizeTab(tab, true);
+      return summarizeTab(tab, (await getTargetTabId()) === tab.id);
     }
     case "page.snapshot": {
-      const dialogTabId = await sharedDialogTabId();
-      if (dialogTabId !== null) return retainedDialogState(dialogTabId);
-      return runPageOperation((page) => captureSnapshot(page));
+      const dialogTabId = async () =>
+        params.tabId === undefined
+          ? sharedDialogTabId()
+          : (await hasRetainedDialog(params.tabId))
+            ? params.tabId
+            : null;
+      const open = await dialogTabId();
+      if (open !== null) return retainedDialogState(open);
+      try {
+        return await runPageOperation(params, (page) => captureSnapshot(page));
+      } catch (error) {
+        // The operation this one waited for opened a dialog.
+        const opened =
+          error instanceof DialogOpenError ? await dialogTabId() : null;
+        if (opened === null) throw error;
+        return retainedDialogState(opened);
+      }
     }
     case "page.click": {
       return runRecordedPageOperation(params, (page, session) =>
@@ -2418,7 +2525,7 @@ async function executeCommand(type, params) {
       );
     }
     case "page.downloadFile": {
-      return runPageOperation((page) =>
+      return runPageOperation(params, (page) =>
         runDialogAware(page, (session) =>
           downloadFileTarget(page, params, session),
         ),
@@ -2428,16 +2535,17 @@ async function executeCommand(type, params) {
       return respondToBrowserDialog(params);
     }
     case "page.screenshot": {
-      return runPageOperation((page) => screenshotTarget(page));
+      return runPageOperation(params, (page) => screenshotTarget(page));
     }
     case "page.getConsoleLogs": {
-      return runPageOperation((page) => consoleLogsTarget(page));
+      return runPageOperation(params, (page) => consoleLogsTarget(page));
     }
     case "page.recordVideo": {
       try {
-        return await runPageOperation((page) =>
+        return await runPageOperation(params, (page) =>
           recordTargetVideo({
             tabId: page.tabId,
+            deadline: page.deadline,
             filename: params.filename,
             duration: params.duration,
           }),
@@ -2495,6 +2603,7 @@ chrome.runtime.onStartup.addListener(() => {
   void clearAllRetainedDialogMarkers().then(() => connect());
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === IN_USE_ALARM_NAME) void sweepTabsInUse();
   if (alarm.name !== RECONNECT_ALARM_NAME) return;
   clearTimeout(reconnectTimer);
   reconnectTimer = undefined;

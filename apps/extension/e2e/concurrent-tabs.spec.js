@@ -1,0 +1,297 @@
+import { expect, test } from "@playwright/test";
+
+import {
+  connectMcp,
+  launchProfile,
+  prepareExtensionArtifact,
+  reserveLoopbackPort,
+  startFixtureServer,
+  startServer,
+  toolCaller,
+  toolText,
+  toolValue,
+  waitFor,
+} from "./harness.js";
+
+function successful(result) {
+  expect(result.isError, toolText(result)).not.toBe(true);
+  return toolValue(result);
+}
+
+function refFor(snapshot, name) {
+  const match = snapshot.snapshot.match(
+    new RegExp(`"${name}"[^\\n]*\\[ref=([^\\]]+)\\]`),
+  );
+  expect(match, snapshot.snapshot).not.toBeNull();
+  return match[1];
+}
+
+// Two clients, each with its own tab, and a third client on the shared target.
+async function withClients(run) {
+  const port = await reserveLoopbackPort();
+  const server = await startServer({ port });
+  const fixture = await startFixtureServer();
+  const artifact = await prepareExtensionArtifact(`ws://127.0.0.1:${port}/extension`);
+  const transcript = [];
+  const clients = [];
+  const dialogs = [];
+  let profile;
+  try {
+    profile = await launchProfile({
+      artifactDir: artifact.artifactDir,
+      userDataDir: artifact.profileDir("tabs"),
+      name: "tabs",
+      viewport: { width: 1_280, height: 720 },
+    });
+    // Playwright would answer dialogs itself.
+    profile.context.on("page", (page) => page.on("dialog", (d) => dialogs.push(d)));
+    const connect = async () => {
+      const client = await connectMcp(server.mcpUrl);
+      clients.push(client);
+      const call = toolCaller(client, transcript);
+      return async (name, args) => successful(await call(name, args));
+    };
+    const shared = await connect();
+    await waitFor(
+      () => shared("browser_instances"),
+      (items) => items.length === 1,
+      "browser connection",
+    );
+    const active = async () =>
+      (await shared("browser_tabs")).filter((tab) => tab.active).map((tab) => tab.id);
+    const activeBefore = await active();
+    const target = await shared("browser_tab_open", {
+      url: `${fixture.baseUrl}/a`,
+      active: false,
+    });
+    expect(target.targeted).toBe(true);
+    const user = async (route) => {
+      const call = await connect();
+      const tab = await call("browser_tab_open", {
+        url: `${fixture.baseUrl}${route}`,
+        active: false,
+        set_target: false,
+      });
+      expect(tab.targeted).toBe(false);
+      const inTab = (name, args = {}) => call(name, { ...args, tab_id: tab.id });
+      const page = await inTab("browser_wait_for", { text: "Isolated fixture" });
+      return { call, inTab, page, tabId: tab.id };
+    };
+    const [a, b] = await Promise.all([user("/a"), user("/b")]);
+    await run({ a, b, fixture, profile, shared, target });
+    expect(await active()).toEqual(activeBefore);
+    expect(
+      (await shared("browser_tabs")).filter((tab) => tab.targeted).map((tab) => tab.id),
+    ).toEqual([target.id]);
+  } catch (error) {
+    console.log("last calls", JSON.stringify(transcript.slice(-12)));
+    throw error;
+  } finally {
+    for (const client of clients) await client.close().catch(() => {});
+    await Promise.allSettled(dialogs.map((dialog) => dialog.dismiss()));
+    await profile?.close().catch(() => {});
+    await artifact.close().catch(() => {});
+    await fixture.close().catch(() => {});
+    await server.close().catch(() => {});
+  }
+}
+
+test("clients work in their own tabs at the same time", async () => {
+  await withClients(async ({ a, b, fixture, shared }) => {
+    // A long wait in one tab holds neither the other tab nor the shared target.
+    let waiting = true;
+    const wait = a.inTab("browser_wait", { time: 4 }).then(() => {
+      waiting = false;
+    });
+    const clicked = await b.inTab("browser_click", {
+      element: "Update",
+      ref: refFor(b.page, "Update"),
+    });
+    expect(clicked.snapshot).toContain("Updated B");
+    await shared("browser_snapshot");
+    await b.call("browser_tabs");
+    expect(waiting).toBe(true);
+    await wait;
+
+    // Text, keys and screenshots land only in their own tab.
+    const type = async (user, letter) => {
+      for (let round = 0; round < 4; round += 1) {
+        const text = letter.repeat(round + 1);
+        const typed = await user.inTab("browser_type", {
+          element: "Name",
+          ref: refFor(user.page, "Name"),
+          text: `${text} `,
+          submit: false,
+        });
+        expect(typed.url).toBe(user.page.url);
+        await user.inTab("browser_press_key", { key: letter });
+        const image = await user.inTab("browser_screenshot");
+        expect(image).toBeUndefined(); // image content, no text
+      }
+      const { snapshot } = await user.inTab("browser_snapshot");
+      expect(snapshot).toContain(`Key: ${letter}`);
+      const l = letter;
+      expect(snapshot).toContain(`${l} ${l}${l}${l} ${l}${l}${l}${l} ${l}${l}${l}${l}${l} ${l}`);
+    };
+    await Promise.all([type(a, "x"), type(b, "y")]);
+    const untouched = await shared("browser_snapshot");
+    expect(untouched.snapshot).toContain("Key: ready");
+
+    // Navigation in one tab makes only that tab's refs stale.
+    const [moved] = await Promise.all([
+      a.inTab("browser_navigate", { url: `${fixture.baseUrl}/slow-a` }),
+      type({ ...b, page: b.page }, "y").catch(() => {}),
+    ]);
+    expect(moved.url).toContain("/slow-a");
+    await b.inTab("browser_hover", {
+      element: "Hover target",
+      ref: refFor(b.page, "Hover target"),
+    });
+    await expect(
+      a.inTab("browser_click", { element: "Update", ref: refFor(a.page, "Update") }),
+    ).rejects.toThrow(/Stale aria-ref/);
+    await expect(
+      a.inTab("browser_click", { element: "Update", ref: refFor(b.page, "Update") }),
+    ).rejects.toThrow(/Stale aria-ref/);
+  });
+});
+
+test("a browser dialog stops only its own tab", async () => {
+  await withClients(async ({ a, b, shared }) => {
+    const open = (user) =>
+      user.inTab("browser_click", {
+        element: "Open confirm",
+        ref: refFor(user.page, "Open confirm"),
+      });
+    const first = await open(a);
+    expect(first.pageState).toBe("browser-dialog");
+    await expect(a.inTab("browser_press_key", { key: "x" })).rejects.toThrow(
+      /browser dialog is open/,
+    );
+    expect((await shared("browser_snapshot")).snapshot).toContain("Isolated fixture");
+    // Anyone who names the tab sees its dialog.
+    expect((await b.call("browser_snapshot", { tab_id: a.tabId })).dialog.ref).toBe(
+      first.dialog.ref,
+    );
+
+    const second = await open(b);
+    expect(second.pageState).toBe("browser-dialog");
+    await expect(
+      b.inTab("browser_dialog_respond", {
+        dialog_ref: first.dialog.ref,
+        action: "accept",
+      }),
+    ).rejects.toThrow(/Stale browser dialog ref/);
+    const answeredB = await b.inTab("browser_dialog_respond", {
+      dialog_ref: second.dialog.ref,
+      action: "dismiss",
+    });
+    expect(answeredB.snapshot).toContain("Confirm result: false");
+    // The ref alone finds the tab.
+    const answeredA = await a.call("browser_dialog_respond", {
+      dialog_ref: first.dialog.ref,
+      action: "accept",
+    });
+    expect(answeredA.snapshot).toContain("Confirm result: true");
+    expect(answeredA.url).toBe(a.page.url);
+  });
+});
+
+test("one tab takes one operation at a time, and gives up when it stays busy", async () => {
+  await withClients(async ({ a, b, fixture, shared, target }) => {
+    const sameTab = (name, args = {}) => b.call(name, { ...args, tab_id: a.tabId });
+    let waiting = true;
+    const wait = a.inTab("browser_wait", { time: 1 }).then(() => {
+      waiting = false;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await sameTab("browser_snapshot");
+    expect(waiting).toBe(false);
+    await wait;
+    await sameTab("browser_navigate", { url: `${fixture.baseUrl}/b` });
+    await expect(
+      a.inTab("browser_click", { element: "Update", ref: refFor(a.page, "Update") }),
+    ).rejects.toThrow(/Stale aria-ref/);
+
+    // An operation on the shared target waits for one that names its tab.
+    const long = a.call("browser_wait", {
+      time: 10,
+      tab_id: target.id,
+      video_filename: "long-wait.webm",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await expect(shared("browser_press_key", { key: "z" })).rejects.toThrow(
+      /Busy: tab \d+ is in use by another operation. Nothing was sent/,
+    );
+    await long;
+    expect((await shared("browser_snapshot")).snapshot).toContain("Key: ready");
+  });
+});
+
+test("recordings queue, and closing a tab affects only that tab", async () => {
+  await withClients(async ({ a, b, shared }) => {
+    const [one, two, typed] = await Promise.all([
+      a.inTab("browser_record_video", { filename: "one.webm", duration: 1 }),
+      b.inTab("browser_record_video", { filename: "two.webm", duration: 1 }),
+      shared("browser_press_key", { key: "k" }),
+    ]);
+    for (const recording of [one, two]) {
+      expect(recording.frameCount).toBeGreaterThan(5);
+      expect(recording.sizeBytes).toBeGreaterThan(0);
+    }
+    expect(typed).toBe("Pressed key k");
+
+    // Closing waits for the operation in that tab.
+    let waiting = true;
+    const wait = a.inTab("browser_wait", { time: 1 }).then(() => {
+      waiting = false;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const still = b.inTab("browser_wait", { time: 2 });
+    await a.call("browser_tab_close", { tab_id: a.tabId });
+    expect(waiting).toBe(false);
+    await wait;
+    await expect(a.inTab("browser_snapshot")).rejects.toThrow(/does not exist or was closed/);
+    await expect(
+      a.inTab("browser_navigate", { url: b.page.url }),
+    ).rejects.toThrow(/does not exist or was closed/);
+    await still;
+  });
+});
+
+test("a named tab carries the mark until it was unused for a while", async () => {
+  await withClients(async ({ a, profile, shared, target }) => {
+    const title = async (tabId) =>
+      (await shared("browser_tabs")).find((tab) => tab.id === tabId).title;
+    await waitFor(() => title(a.tabId), (t) => t.startsWith("◉ "), "in-use mark");
+    expect(await title(target.id)).toMatch(/^◉ /);
+    // The popup lists it beside the target.
+    const popup = await profile.context.newPage();
+    const [shownBefore] = (await shared("browser_tabs")).filter((tab) => tab.active);
+    expect(shownBefore).toBeDefined();
+    await popup.goto(new URL("popup.html", profile.worker.url()).href);
+    await expect(popup.locator("#target")).toHaveText(
+      new RegExp(`^(Target|Operating): .*\\(${target.id}\\)$`),
+    );
+    await expect(popup.locator("#tabs-in-use li")).toHaveCount(2);
+    await expect(popup.locator("#tabs-in-use")).toContainText(`(${a.tabId})`);
+    await popup.close();
+    await profile.worker.evaluate(() => globalThis.__chromeBridgeSweepTabsInUse());
+    expect(await title(a.tabId)).toMatch(/^◉ /);
+    await profile.worker.evaluate(async (tabId) => {
+      await chrome.storage.session.set({ [`inUse:${tabId}`]: Date.now() - 301_000 });
+      await globalThis.__chromeBridgeSweepTabsInUse();
+    }, a.tabId);
+    await waitFor(() => title(a.tabId), (t) => !t.startsWith("◉ "), "mark removed");
+    expect(await title(target.id)).toMatch(/^◉ /);
+
+    // Showing a named tab does not make it the target.
+    const [before] = (await shared("browser_tabs")).filter((tab) => tab.active);
+    const shown = await a.call("browser_tab_activate", {
+      tab_id: a.tabId,
+      set_target: false,
+    });
+    expect(shown).toMatchObject({ active: true, targeted: false });
+    await a.call("browser_tab_activate", { tab_id: before.id, set_target: false });
+  });
+});

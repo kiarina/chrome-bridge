@@ -11,6 +11,7 @@ from chrome_bridge_mcp.bridge import (
     BridgeHub,
     BrowserConnection,
     BrowserController,
+    ExtensionBusyError,
     ExtensionCommandError,
     ExtensionUnavailableError,
 )
@@ -1476,3 +1477,145 @@ async def test_unknown_explicit_browser_id_never_falls_back() -> None:
     with pytest.raises(ExtensionUnavailableError, match="browser_instances"):
         await registry.request("tabs.list", {}, BROWSER_B)
     assert socket.sent == []
+
+
+# Every page operation, with the fewest arguments.
+PAGE_OPERATIONS: list[tuple[str, tuple[Any, ...], str]] = [
+    ("snapshot", (), "page.snapshot"),
+    ("respond_to_dialog", ("s1d1", "accept"), "page.dialogRespond"),
+    ("click", ("Save", "s1e1"), "page.click"),
+    ("hover", ("Save", "s1e1"), "page.hover"),
+    ("drag", ("Card", "s1e1", "Done", "s1e2"), "page.drag"),
+    (
+        "upload_files",
+        ("File", "s1e1", [str(Path(__file__).resolve())]),
+        "page.uploadFile",
+    ),
+    ("type_text", ("Name", "s1e1", "x", False), "page.type"),
+    ("select_option", ("Color", "s1e1", ["x"]), "page.selectOption"),
+    ("press_key", ("Enter",), "page.pressKey"),
+    ("press_key_result", ("Enter",), "page.pressKey"),
+    ("navigate", ("https://example.test/",), "page.navigate"),
+    ("go_back", (), "page.goBack"),
+    ("go_forward", (), "page.goForward"),
+    ("wait", (0,), "page.wait"),
+    ("wait_result", (0,), "page.wait"),
+    ("wait_for", ("Saved",), "page.waitFor"),
+    ("download_file", ("Export", "s1e1"), "page.downloadFile"),
+    ("record_video", ("a.webm", 1), "page.recordVideo"),
+    ("screenshot", (), "page.screenshot"),
+    ("screenshot_result", (), "page.screenshot"),
+    ("console_logs", (), "page.getConsoleLogs"),
+]
+
+
+@pytest.mark.parametrize(("method", "arguments", "command"), PAGE_OPERATIONS)
+async def test_page_operation_goes_to_the_named_tab(
+    method: str, arguments: tuple[Any, ...], command: str
+) -> None:
+    hub = BridgeHub(timeout_seconds=1)
+    socket = FakeSocket()
+    await hub.attach(socket, v2_hello(BROWSER_A, extension_version="0.7.0"))
+    operation = getattr(BrowserController(hub), method)
+
+    for tab_id in (None, 42):
+        task = asyncio.create_task(operation(*arguments, tab_id=tab_id))
+        await asyncio.sleep(0)
+        request = socket.sent[-1]
+        assert request["type"] == command
+        assert request["params"].get("tabId") == tab_id
+        assert ("tabId" in request["params"]) is (tab_id is not None)
+        hub.receive({"id": request["id"], "ok": False, "error": "stop"})
+        with pytest.raises(ExtensionCommandError, match="stop"):
+            await task
+
+
+@pytest.mark.parametrize(("method", "arguments", "command"), PAGE_OPERATIONS)
+async def test_named_tab_requires_extension_07(
+    method: str, arguments: tuple[Any, ...], command: str
+) -> None:
+    hub = BridgeHub(timeout_seconds=1)
+    socket = FakeSocket()
+    await hub.attach(socket, v2_hello(BROWSER_A, extension_version="0.6.0"))
+    operation = getattr(BrowserController(hub), method)
+
+    with pytest.raises(ExtensionCommandError, match="tab_id requires .* 0.7.0"):
+        await operation(*arguments, tab_id=42)
+    with pytest.raises(ValueError, match="tab_id"):
+        await operation(*arguments, tab_id=-1)
+    assert socket.sent == []
+
+
+async def test_set_target_is_sent_only_when_false() -> None:
+    hub = BridgeHub(timeout_seconds=1)
+    socket = FakeSocket()
+    await hub.attach(socket, v2_hello(BROWSER_A, extension_version="0.7.0"))
+    controller = BrowserController(hub)
+    for call, params in [
+        (
+            controller.open_tab("about:blank", False),
+            {"url": "about:blank", "active": False},
+        ),
+        (
+            controller.open_tab("about:blank", False, None, False),
+            {"url": "about:blank", "active": False, "setTarget": False},
+        ),
+        (controller.activate_tab(7), {"tabId": 7}),
+        (controller.activate_tab(7, None, False), {"tabId": 7, "setTarget": False}),
+    ]:
+        task = asyncio.create_task(call)
+        await asyncio.sleep(0)
+        assert socket.sent[-1]["params"] == params
+        hub.receive({"id": socket.sent[-1]["id"], "ok": True, "result": {"id": 7}})
+        await task
+
+    await hub.attach(socket, v2_hello(BROWSER_A, extension_version="0.6.0"))
+    sent = len(socket.sent)
+    for refused in (
+        controller.open_tab("about:blank", False, None, False),
+        controller.activate_tab(7, None, False),
+    ):
+        with pytest.raises(ExtensionCommandError, match="set_target=false requires"):
+            await refused
+    assert len(socket.sent) == sent
+
+
+async def test_operations_that_may_wait_for_a_tab_get_longer_to_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = BridgeHub(timeout_seconds=15)
+    connection = await hub.attach(
+        FakeSocket(), v2_hello(BROWSER_A, extension_version="0.7.0")
+    )
+    timeouts: list[float] = []
+    named = asyncio.Event()
+
+    async def request(command: str, params: Any, *, timeout_seconds: float) -> None:
+        timeouts.append(timeout_seconds)
+        if "tabId" in params:
+            await named.wait()
+
+    monkeypatch.setattr(connection, "request", request)
+    await connection.page_request("page.wait", {"time": 0})
+    task = asyncio.create_task(
+        connection.page_request("page.wait", {"time": 0}, tab_id=1)
+    )
+    await asyncio.sleep(0)
+    await connection.page_request("page.wait", {"time": 0})
+    named.set()
+    await task
+    await connection.page_request("page.wait", {"time": 0})
+    assert timeouts == [15, 25, 25, 15]
+
+
+async def test_busy_extension_answer_is_its_own_error() -> None:
+    hub = BridgeHub(timeout_seconds=1)
+    socket = FakeSocket()
+    await hub.attach(socket)
+    task = asyncio.create_task(hub.request("page.snapshot", {}))
+    await asyncio.sleep(0)
+    hub.receive(
+        {"id": socket.sent[0]["id"], "ok": False, "error": "Busy: tab 7 is in use"}
+    )
+    with pytest.raises(ExtensionBusyError, match="tab 7"):
+        await task

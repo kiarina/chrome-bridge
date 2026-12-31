@@ -4,7 +4,7 @@ import asyncio
 import secrets
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -61,8 +61,19 @@ class _Waiter:
     granted_lease: SessionLease | None = None
 
 
+@dataclass(slots=True)
+class _TabLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class OperationCoordinator:
-    """A fair, process-wide lease for all browser operations."""
+    """Decides which browser operations may run at the same time.
+
+    Operations on the shared target take one fair, process-wide lease, which an
+    exclusive session keeps across calls. Operations that name their tab only wait
+    for each other within that tab, and run beside the lease.
+    """
 
     def __init__(
         self,
@@ -76,11 +87,17 @@ class OperationCoordinator:
         self._waiters: deque[_Waiter] = deque()
         self._active_session: SessionLease | None = None
         self._single_active = False
+        self._tab_locks: dict[Hashable, _TabLock] = {}
+        self._unshared_calls = 0
         self._closed = False
         self._reaper: asyncio.Task[None] | None = None
 
     @property
     def busy(self) -> bool:
+        return self._shared_busy or self._unshared_calls > 0
+
+    @property
+    def _shared_busy(self) -> bool:
         return self._active_session is not None or self._single_active
 
     @property
@@ -208,6 +225,53 @@ class OperationCoordinator:
                 self._single_active = False
                 self._grant_next_locked()
 
+    async def require_session(self, session_id: str, token: str) -> None:
+        """Check a session for a call that does not need its lease."""
+        async with self._guard:
+            lease = self._require_session_locked(session_id, token)
+            if self._clock() >= min(lease.idle_deadline, lease.maximum_deadline):
+                await self._expire_session_locked(lease)
+                raise SessionNotFoundError("Exclusive session expired")
+
+    @asynccontextmanager
+    async def unshared_call(self) -> AsyncIterator[None]:
+        """Run a call that neither uses nor changes the shared target."""
+        if self._closed:
+            raise RuntimeError("Coordinator closed")
+        self._unshared_calls += 1
+        self._activity_locked()
+        try:
+            yield
+        finally:
+            self._unshared_calls -= 1
+            self._activity_locked()
+
+    @asynccontextmanager
+    async def tab_call(
+        self, tab: Hashable, timeout_seconds: float = 30
+    ) -> AsyncIterator[None]:
+        """Run a call in its own tab, after the earlier calls in that tab."""
+        async with self.unshared_call():
+            entry = self._tab_locks.setdefault(tab, _TabLock())
+            entry.users += 1
+            try:
+                try:
+                    async with asyncio.timeout(timeout_seconds):
+                        await entry.lock.acquire()
+                except TimeoutError as error:
+                    raise CoordinatorBusyError(
+                        "The tab is in use by another operation. Nothing was sent; "
+                        "try again later."
+                    ) from error
+                try:
+                    yield
+                finally:
+                    entry.lock.release()
+            finally:
+                entry.users -= 1
+                if entry.users == 0:
+                    self._tab_locks.pop(tab, None)
+
     async def _enqueue(self, waiter: _Waiter) -> None:
         async with self._guard:
             if self._closed:
@@ -231,7 +295,7 @@ class OperationCoordinator:
             self._grant_next_locked()
 
     def _grant_next_locked(self) -> None:
-        if self.busy:
+        if self._shared_busy:
             return
         while self._waiters:
             waiter = self._waiters.popleft()

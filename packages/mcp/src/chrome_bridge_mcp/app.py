@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import wraps
 from importlib.metadata import version
 from typing import Any
@@ -20,6 +20,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from .bridge import (
     BrowserController,
     BrowserRegistry,
+    ExtensionBusyError,
     ExtensionCommandError,
     ExtensionUnavailableError,
 )
@@ -30,7 +31,13 @@ from .coordination import (
     SessionAuthenticationError,
     SessionNotFoundError,
 )
-from .direct_api import DirectArgumentError, DirectDispatcher, DirectMethodNotFoundError
+from .direct_api import (
+    SHARED,
+    DirectArgumentError,
+    DirectDispatcher,
+    DirectMethodNotFoundError,
+    operation_lane,
+)
 from .protocol import (
     ProtocolValidationError,
     validate_extension_initial_message,
@@ -71,18 +78,34 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
             "browser_dialog_respond with its exact dialog ref before other page actions. "
             "An element keeps its ref across snapshots of the same document, so refs from "
             "one snapshot stay usable after other operations; take a new browser_snapshot "
-            "after navigation, a target change, a dialog, or a stale-ref error."
+            "after navigation, a target change, a dialog, or a stale-ref error. "
+            "When other clients may use the same browser, open your own tab with "
+            "browser_tab_open(set_target=false) and pass its id as tab_id to every page "
+            "tool: the call then acts on that tab, never on the shared target."
         ),
     )
+
+    def enter_lane(
+        method: str,
+        values: dict[str, Any],
+        session: tuple[str, str] | None = None,
+    ) -> AbstractAsyncContextManager[None]:
+        lane = operation_lane(controller, method, values)
+        timeout = settings.operation_wait_timeout_seconds
+        if lane == SHARED:
+            if session is not None:
+                return coordinator.session_call(*session)
+            return coordinator.single_call(timeout)
+        if lane is None:
+            return coordinator.unshared_call()
+        return coordinator.tab_call(lane, timeout)
 
     def tool(*, name: str) -> Any:
         def decorate(function: Any) -> Any:
             @wraps(function)
             async def coordinated(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    async with coordinator.single_call(
-                        settings.operation_wait_timeout_seconds
-                    ):
+                    async with enter_lane(name, kwargs):
                         return await function(*args, **kwargs)
                 except _TOOL_CONTRACT_ERRORS as error:
                     # The MCP SDK hides unexpected handler exceptions from clients.
@@ -106,10 +129,13 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
 
     @tool(name="browser_tab_open")
     async def browser_tab_open(
-        url: str = "about:blank", active: bool = True, browser_id: str | None = None
+        url: str = "about:blank",
+        active: bool = True,
+        set_target: bool = True,
+        browser_id: str | None = None,
     ) -> dict[str, Any]:
-        """Open a tab; if no target exists, make the new tab the target."""
-        return await controller.open_tab(url, active, browser_id)
+        """Open a tab; if no target exists and set_target, make it the target."""
+        return await controller.open_tab(url, active, browser_id, set_target)
 
     @tool(name="browser_tab_close")
     async def browser_tab_close(
@@ -127,26 +153,33 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
 
     @tool(name="browser_tab_activate")
     async def browser_tab_activate(
-        tab_id: int, browser_id: str | None = None
+        tab_id: int, set_target: bool = True, browser_id: str | None = None
     ) -> dict[str, Any]:
-        """Select the target, activate its Chrome tab, and focus its window."""
-        return await controller.activate_tab(tab_id, browser_id)
+        """Activate a Chrome tab, focus its window, and by default select it."""
+        return await controller.activate_tab(tab_id, browser_id, set_target)
 
     @tool(name="browser_snapshot")
-    async def browser_snapshot(browser_id: str | None = None) -> dict[str, Any]:
+    async def browser_snapshot(
+        tab_id: int | None = None, browser_id: str | None = None
+    ) -> dict[str, Any]:
         """Return the selected target's document or dominant browser-dialog state."""
-        return await controller.snapshot(browser_id)
+        return await controller.snapshot(browser_id, tab_id=tab_id)
 
     @tool(name="browser_dialog_respond")
     async def browser_dialog_respond(
         dialog_ref: str,
         action: str,
         prompt_text: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Accept or dismiss the exact browser dialog returned in PageState."""
         return await controller.respond_to_dialog(
-            dialog_ref, action, prompt_text, browser_id
+            dialog_ref,
+            action,
+            prompt_text,
+            browser_id,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_click")
@@ -154,10 +187,13 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         element: str,
         ref: str,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Click an exact target ref, optionally recording it to a WebM."""
-        return await controller.click(element, ref, browser_id, video_filename)
+        return await controller.click(
+            element, ref, browser_id, video_filename, tab_id=tab_id
+        )
 
     @tool(name="browser_drag")
     async def browser_drag(
@@ -166,6 +202,7 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         endElement: str,
         endRef: str,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Drag between exact refs, optionally recording it to a WebM."""
@@ -176,6 +213,7 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
             endRef,
             browser_id,
             video_filename,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_hover")
@@ -183,10 +221,13 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         element: str,
         ref: str,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Hover an exact target ref, optionally recording it to a WebM."""
-        return await controller.hover(element, ref, browser_id, video_filename)
+        return await controller.hover(
+            element, ref, browser_id, video_filename, tab_id=tab_id
+        )
 
     @tool(name="browser_upload_file")
     async def browser_upload_file(
@@ -194,6 +235,7 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         ref: str,
         paths: list[str],
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Upload local files, optionally recording through input change and snapshot.
@@ -202,7 +244,12 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         browser_snapshot.
         """
         return await controller.upload_files(
-            element, ref, paths, browser_id, video_filename
+            element,
+            ref,
+            paths,
+            browser_id,
+            video_filename,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_type")
@@ -212,11 +259,18 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         text: str,
         submit: bool,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Type into an exact ref, optionally recording it to a WebM."""
         return await controller.type_text(
-            element, ref, text, submit, browser_id, video_filename
+            element,
+            ref,
+            text,
+            submit,
+            browser_id,
+            video_filename,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_select_option")
@@ -225,55 +279,68 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         ref: str,
         values: list[str],
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Select exact values, optionally recording it to a WebM."""
         return await controller.select_option(
-            element, ref, values, browser_id, video_filename
+            element,
+            ref,
+            values,
+            browser_id,
+            video_filename,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_press_key")
     async def browser_press_key(
         key: str,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> str | dict[str, Any]:
         """Press a key or chord, optionally recording it to a WebM."""
-        return await controller.press_key(key, browser_id, video_filename)
+        return await controller.press_key(
+            key, browser_id, video_filename, tab_id=tab_id
+        )
 
     @tool(name="browser_navigate")
     async def browser_navigate(
         url: str,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Navigate the target, creating a background target tab if none exists."""
-        return await controller.navigate(url, browser_id, video_filename)
+        return await controller.navigate(url, browser_id, video_filename, tab_id=tab_id)
 
     @tool(name="browser_go_back")
     async def browser_go_back(
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Navigate backward, optionally recording through the snapshot."""
-        return await controller.go_back(browser_id, video_filename)
+        return await controller.go_back(browser_id, video_filename, tab_id=tab_id)
 
     @tool(name="browser_go_forward")
     async def browser_go_forward(
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Navigate forward, optionally recording through the snapshot."""
-        return await controller.go_forward(browser_id, video_filename)
+        return await controller.go_forward(browser_id, video_filename, tab_id=tab_id)
 
     @tool(name="browser_wait")
     async def browser_wait(
         time: float,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> str | dict[str, Any]:
         """Wait up to 10 seconds, optionally recording the target to a WebM."""
-        return await controller.wait(time, browser_id, video_filename)
+        return await controller.wait(time, browser_id, video_filename, tab_id=tab_id)
 
     @tool(name="browser_wait_for")
     async def browser_wait_for(
@@ -281,11 +348,17 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         state: str = "visible",
         timeout: float = 10,
         video_filename: str | None = None,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Wait for accessible text to become visible or hidden, then snapshot."""
         return await controller.wait_for(
-            text, state, timeout, browser_id, video_filename
+            text,
+            state,
+            timeout,
+            browser_id,
+            video_filename,
+            tab_id=tab_id,
         )
 
     @tool(name="browser_download_file")
@@ -293,27 +366,41 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
         element: str,
         ref: str,
         timeout: float = 10,
+        tab_id: int | None = None,
         browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Click an exact ref and wait for its target download to complete."""
-        return await controller.download_file(element, ref, timeout, browser_id)
+        return await controller.download_file(
+            element, ref, timeout, browser_id, tab_id=tab_id
+        )
 
     @tool(name="browser_record_video")
     async def browser_record_video(
-        filename: str, duration: float, browser_id: str | None = None
+        filename: str,
+        duration: float,
+        tab_id: int | None = None,
+        browser_id: str | None = None,
     ) -> dict[str, Any]:
         """Record the current target as a silent WebM in Downloads/chrome-bridge."""
-        return await controller.record_video(filename, duration, browser_id)
+        return await controller.record_video(
+            filename, duration, browser_id, tab_id=tab_id
+        )
 
     @tool(name="browser_screenshot")
-    async def browser_screenshot(browser_id: str | None = None) -> Image:
+    async def browser_screenshot(
+        tab_id: int | None = None, browser_id: str | None = None
+    ) -> Image:
         """Capture the target viewport as a PNG without focusing its tab."""
-        return Image(data=await controller.screenshot(browser_id), format="png")
+        return Image(
+            data=await controller.screenshot(browser_id, tab_id=tab_id), format="png"
+        )
 
     @tool(name="browser_get_console_logs")
-    async def browser_get_console_logs(browser_id: str | None = None) -> str:
+    async def browser_get_console_logs(
+        tab_id: int | None = None, browser_id: str | None = None
+    ) -> str:
         """Get up to 100 console and exception entries from the target page."""
-        entries = await controller.console_logs(browser_id)
+        entries = await controller.console_logs(browser_id, tab_id=tab_id)
         return "\n".join(
             json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
             for entry in entries
@@ -410,22 +497,18 @@ def create_app(settings: Settings, request_shutdown: Any | None = None) -> Any:
                 )
             session_id = request.headers.get("x-chrome-bridge-session")
             authorization = request.headers.get("authorization")
-            if session_id is None and authorization is None:
-                async with coordinator.single_call(
-                    settings.operation_wait_timeout_seconds
-                ):
-                    entered = True
-                    result = await dispatcher.call(method, arguments)
-            elif session_id is not None and authorization is not None:
-                async with coordinator.session_call(
-                    session_id, _session_token(request)
-                ):
-                    entered = True
-                    result = await dispatcher.call(method, arguments)
-            else:
+            if (session_id is None) != (authorization is None):
                 raise SessionAuthenticationError(
                     "Session ID and bearer token must be provided together"
                 )
+            session = None
+            if session_id is not None:
+                session = (session_id, _session_token(request))
+                await coordinator.require_session(*session)
+            values = dispatcher.parse(method, arguments)
+            async with enter_lane(method, values, session):
+                entered = True
+                result = await dispatcher.call(method, values)
             return JSONResponse({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001 -- Direct API error envelope boundary
             outcome_unknown = entered and (
@@ -595,7 +678,7 @@ def _api_error(error: Exception, *, outcome_unknown: bool = False) -> JSONRespon
         status, code = 401, "invalid_session_token"
     elif isinstance(error, SessionNotFoundError):
         status, code = 409, "session_expired"
-    elif isinstance(error, CoordinatorBusyError):
+    elif isinstance(error, (CoordinatorBusyError, ExtensionBusyError)):
         status, code, retryable = 409, "busy", True
     elif isinstance(error, ExtensionUnavailableError):
         status, code, retryable = 503, "extension_unavailable", True
