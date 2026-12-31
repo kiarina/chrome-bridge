@@ -339,13 +339,12 @@ test("a restarted server is not sent the answers of the one before", async () =>
 test("one tab takes one operation at a time, and gives up when it stays busy", async () => {
   await withClients(async ({ a, b, fixture, shared, target }) => {
     const sameTab = (name, args = {}) => b.call(name, { ...args, tab_id: a.tabId });
-    let waiting = true;
-    const wait = a.inTab("browser_wait", { time: 1 }).then(() => {
-      waiting = false;
-    });
+    // Judged by the time it takes: the two answers may arrive in either order.
+    const wait = a.inTab("browser_wait", { time: 2 });
     await new Promise((resolve) => setTimeout(resolve, 200));
+    const started = Date.now();
     await sameTab("browser_snapshot");
-    expect(waiting).toBe(false);
+    expect(Date.now() - started).toBeGreaterThan(1_500);
     await wait;
     await sameTab("browser_navigate", { url: `${fixture.baseUrl}/b` });
     await expect(
@@ -381,14 +380,12 @@ test("recordings queue, and closing a tab affects only that tab", async () => {
     expect(typed).toBe("Pressed key k");
 
     // Closing waits for the operation in that tab.
-    let waiting = true;
-    const wait = a.inTab("browser_wait", { time: 1 }).then(() => {
-      waiting = false;
-    });
+    const wait = a.inTab("browser_wait", { time: 2 });
     await new Promise((resolve) => setTimeout(resolve, 200));
-    const still = b.inTab("browser_wait", { time: 2 });
+    const still = b.inTab("browser_wait", { time: 3 });
+    const started = Date.now();
     await a.call("browser_tab_close", { tab_id: a.tabId });
-    expect(waiting).toBe(false);
+    expect(Date.now() - started).toBeGreaterThan(1_500);
     await wait;
     await expect(a.inTab("browser_snapshot")).rejects.toThrow(/does not exist or was closed/);
     await expect(
