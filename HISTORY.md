@@ -1,5 +1,15 @@
 # History
 
+## 2026-12-31
+
+### Extension 0.6.0 is published
+
+- The Store approved and published 0.6.0 on the day of submission (2026-10-15): the
+  listing shows 0.6.0 and the daily status run `38835921014` reports `PUBLISHED` with no
+  pending submission. Found on 2026-12-31, well after the check date in `waiting/`.
+- `/health` of the server on the macOS development machine reports extension 0.6.0 for
+  the connected everyday Chrome. Whether that copy came from the Store was not checked.
+
 ## 2026-10-15
 
 ### v0.6.0 released (extension 0.6.0, server and SDK)

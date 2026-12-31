@@ -1,7 +1,7 @@
 # Let several clients work in different tabs of one Chrome at once
 
-**State (2026-12-31): design proposed, waiting for kiarina's decisions (below). Nothing is
-implemented.** The premise was checked with a throwaway probe ("What was measured").
+**State (2026-12-31): the form is agreed; stage 2 (extension, both servers, SDK) is being
+implemented.** See "Decisions" and "Progress".
 
 **Done when:** two clients act in two tabs at the same time with E2E coverage, in both
 servers (`scripts/check_server_conformance.py`), clients that never name a tab behave as
@@ -257,14 +257,20 @@ Through the released server path (0.6.0 server and extension):
 Not checked: a browser with a window, branded Chrome, Windows, more than 3 tabs, sites
 with heavy pages, and the proposed code itself.
 
-## Decisions for kiarina
+## Decisions
 
-1. **Optional `tab_id`, or a target per client?** Recommended: `tab_id`
-2. **Does an exclusive session stop `tab_id` calls?** Recommended: no. Otherwise one
-   session still stops everyone, which is the problem to solve
-3. **Start with stage 1 in the embedding app?** Recommended: yes. It needs no release here
-   and fixes the wrong-tab operations; parallelism follows with stage 2
-4. **Mark tabs used by `tab_id` in their title for 5 minutes?** Recommended: yes, so the
-   person sees which tabs are in use. The alternative is a mark only while an operation runs
+| Decision | By |
+| --- | --- |
+| Page operations take an optional `tab_id`; without it nothing changes. An embedding app fills in the last tab each of its agents chose | kiarina, 2026-12-31 |
+| Two users in one tab are not refused | kiarina, 2026-12-31 |
+| Submitting to the Store needs a separate go-ahead right before it | kiarina, 2026-12-31 |
+| An exclusive session does not stop `tab_id` calls. Otherwise one session still stops everyone | agent, 2026-12-31 |
+| Stage 1 (select and operation paired in the embedding app) is done as well | agent, 2026-12-31 |
+| A tab used by `tab_id` keeps its title mark for 5 minutes, so the person sees which tabs are in use | agent, 2026-12-31 |
 
-Submitting to the Store and publishing the packages need a separate go-ahead at stage 3.
+Releases and package publication also wait for a go-ahead at stage 3. Stages 1 and 4 are
+done in the embedding app's own repository.
+
+## Progress
+
+- 2026-12-31: started stage 2 with the extension internals, behavior unchanged
