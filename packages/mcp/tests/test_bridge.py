@@ -1625,3 +1625,33 @@ async def test_busy_extension_answer_is_its_own_error() -> None:
     )
     with pytest.raises(ExtensionBusyError, match="tab 7"):
         await task
+
+
+async def test_named_tabs_follow_new_ids_and_end_with_selection() -> None:
+    hub = BridgeHub(timeout_seconds=1)
+    socket = FakeSocket()
+    connection = await hub.attach(
+        socket, v2_hello(BROWSER_A, extension_version="0.7.0")
+    )
+    controller = BrowserController(hub)
+
+    async def answer(call: Any, result: Any) -> None:
+        task = asyncio.create_task(call)
+        await asyncio.sleep(0)
+        hub.receive({"id": socket.sent[-1]["id"], "ok": True, "result": result})
+        await task
+
+    await answer(controller.open_tab("about:blank", False, None, False), {"id": 1})
+    controller.note_named_tab(None, 2)
+    controller.note_named_tab(None, 3)
+    assert connection.named_tabs == {1, 2, 3}
+    # Tab 1 got a new ID, tab 2 is gone, tab 9 was never named.
+    await answer(
+        controller.list_tabs(), [{"id": 8, "previousIds": [1]}, {"id": 3}, {"id": 9}]
+    )
+    assert connection.named_tabs == {1, 8, 3}
+    await answer(controller.activate_tab(3, None, False), {"id": 3})
+    assert controller.is_named_tab(None, 3)
+    await answer(controller.activate_tab(3), {"id": 3})
+    await answer(controller.select_tab(1), {"id": 8})
+    assert connection.named_tabs == set()

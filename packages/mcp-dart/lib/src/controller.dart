@@ -140,6 +140,12 @@ class BrowserController {
     return _withBrowserId(_json(result), c);
   }
 
+  /// A tab chosen as the target is worked on without its name from now on.
+  static void _releaseNamedTab(BrowserConnection c, int tabId, Object? tab) {
+    c.namedTabs.remove(tabId);
+    if (tab is Map) c.namedTabs.remove(tab['id']);
+  }
+
   static Json _tabResult(String command, Object? result, BrowserConnection c) {
     if (result is! Map) {
       throw ExtensionCommandError('$command returned an invalid response');
@@ -155,12 +161,18 @@ class BrowserController {
         'tabs.list returned an invalid response',
       );
     }
-    c.namedTabs.retainAll({
-      for (final tab in result.whereType<Map>()) ...[
+    // Only tabs that are still there, each under every ID it had.
+    final named = <int>{};
+    for (final tab in result.whereType<Map>()) {
+      final ids = [
         tab['id'],
         ...tab['previousIds'] as List? ?? const [],
-      ],
-    });
+      ].whereType<int>();
+      if (ids.any(c.namedTabs.contains)) named.addAll(ids);
+    }
+    c.namedTabs
+      ..clear()
+      ..addAll(named);
     return [for (final tab in result) _withBrowserId(_json(tab), c)];
   }
 
@@ -195,6 +207,7 @@ class BrowserController {
   Future<Json> selectTab(int tabId, [String? browserId]) async {
     final c = _connection(browserId);
     final result = await c.request('tabs.select', {'tabId': tabId});
+    _releaseNamedTab(c, tabId, result);
     return _tabResult('tabs.select', result, c);
   }
 
@@ -208,6 +221,7 @@ class BrowserController {
       'tabId': tabId,
       ..._targetParams(c, setTarget),
     });
+    if (setTarget) _releaseNamedTab(c, tabId, result);
     return _tabResult('tabs.activate', result, c);
   }
 

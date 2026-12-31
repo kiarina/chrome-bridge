@@ -45,7 +45,8 @@ own element or is refused as stale, while a key press goes to whatever has focus
 stays in use makes the call fail as `busy` with nothing sent.
 
 Chrome discards tabs that were not used for a while. The next call there loads the page
-again, so what was typed into it may be gone and its old refs are stale. Some Chrome
+again, so what was typed into it may be gone and its old refs are stale. If the page loads
+slowly, the call fails as `busy` with nothing sent; try again shortly. Some Chrome
 versions also give the tab a new ID. The ID you have keeps working until the tab is closed.
 To learn the current one, read `tabId` in the result of a call with `tab_id` (snapshots,
 dialogs, and the Direct API's key and wait results), or look for your ID in `previousIds`
@@ -177,7 +178,8 @@ Lists connected Chrome browser instances.
 
 ### `browser_tabs`
 
-Lists every tab in every window of the specified browser.
+Lists every tab in every window of the specified browser. It answers at once: sent together
+with other calls, it does not show what those still have to do.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |

@@ -172,9 +172,11 @@ The same code is the fallback while a browser still has an older extension.
 ## Existing MCP clients
 
 Nothing changes for a client that sends no `tab_id`: same arguments, results, target and
-order. Two differences are visible:
+order. Three differences are visible:
 
 - Another client may be working in other tabs at the same time
+- `browser_tabs` and `browser_instances` answer at once. Sent together with other calls, the
+  list no longer shows their effect
 - The tool list grows by one optional argument per page tool, which costs a model some
   tokens. The server instructions gain one sentence on when to use it
 
@@ -313,8 +315,14 @@ Differences from the design above:
   operation in the target's tab across a reconnect. Always allowing 25 seconds would make
   every client wait longer for a page that hangs
 - Closing the shared target keeps its place in the order of calls that name no tab, unless
-  another client names that same tab. Waiting then too would make a client that works in
-  its own tab wait for everyone else's operations
+  a call has named that same tab since it was selected. One such call is enough. Waiting then
+  too would make a client that works in its own tab wait for everyone else's operations
+- `browser_navigate` in a discarded tab loads the old page before the new one. Skipping it
+  would need a second way into an operation, for a page without a document
+- When something discards a tab in the middle of an operation and the tab keeps its ID, the
+  operation gets no answer: it times out, and the tab stays busy until it is closed. Seen
+  only with an explicit `chrome.tabs.discard`. Whether Chrome's own memory saver does this
+  to a tab under the debugger was not checked
 - `◉` marks the target and the tabs in use alike. The popup tells them apart; a second
   glyph would need explaining in the page title
 - Tabs that share a process through `window.open` stop together during a dialog. Chrome

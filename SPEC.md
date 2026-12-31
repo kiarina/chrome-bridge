@@ -80,7 +80,8 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
   `set_target=false`, waits only for the operations in that tab: up to 10 seconds in the
   server and 10 in the extension, then it closes the tab anyway. Closing any other tab
   takes its turn with the operations on the shared target, so a client that never names a
-  tab keeps the order of its calls. An open browser dialog does not delay either.
+  tab keeps the order of its calls. Selecting a tab as the target makes it such a tab again,
+  until the next call that names it. An open browser dialog does not delay either.
 - A dialog that is being answered refuses a second answer, and a snapshot of its tab, as
   busy. The first answer keeps its result.
 - Chrome may give a tab a new ID, for example when it discards a background tab to save
@@ -90,7 +91,9 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
   page result of a call that named its tab carries the current one as `tabId`. The earlier
   IDs are forgotten when the extension is reloaded.
 - An operation in a discarded tab loads its page again first, so refs from before are
-  stale.
+  stale. When that takes longer than 4 seconds the operation fails as busy with nothing
+  sent, and the page goes on loading. When Chrome replaces the tab during an operation, the
+  outcome is unknown and the error gives the current ID.
 - A browser dialog blocks only its own tab. The target cannot be changed while the target
   itself has one.
 - `tab_id` and `set_target=false` require extension 0.7.0. With an older one the server

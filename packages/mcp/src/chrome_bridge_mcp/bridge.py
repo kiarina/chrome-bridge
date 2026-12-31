@@ -348,6 +348,13 @@ class BrowserController:
     def is_named_tab(self, browser_id: str | None, tab_id: int) -> bool:
         return tab_id in self._connection(browser_id).named_tabs
 
+    @staticmethod
+    def _release_named_tab(
+        connection: BrowserConnection, tab_id: int, tab: dict[str, Any]
+    ) -> None:
+        """A tab chosen as the target is worked on without its name from now on."""
+        connection.named_tabs -= {tab_id, tab.get("id")}
+
     def supports_named_tabs(self, browser_id: str | None) -> bool:
         """Whether the browser's extension runs operations on named tabs."""
         try:
@@ -458,11 +465,14 @@ class BrowserController:
         result = await connection.request("tabs.list", {})
         if not isinstance(result, list):
             raise ExtensionCommandError("tabs.list returned an invalid response")
-        connection.named_tabs &= {
-            tab_id
+        # Only tabs that are still there, each under every ID it had.
+        ids = [
+            {tab.get("id"), *tab.get("previousIds", ())}
             for tab in result
             if isinstance(tab, dict)
-            for tab_id in (tab.get("id"), *tab.get("previousIds", ()))
+        ]
+        connection.named_tabs = {
+            tab_id for tab in ids if tab & connection.named_tabs for tab_id in tab
         }
         return [self._with_browser_id(tab, connection) for tab in result]
 
@@ -512,6 +522,7 @@ class BrowserController:
         result = await connection.request("tabs.select", {"tabId": tab_id})
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.select returned an invalid response")
+        self._release_named_tab(connection, tab_id, result)
         return self._with_browser_id(result, connection)
 
     async def activate_tab(
@@ -524,6 +535,8 @@ class BrowserController:
         )
         if not isinstance(result, dict):
             raise ExtensionCommandError("tabs.activate returned an invalid response")
+        if set_target:
+            self._release_named_tab(connection, tab_id, result)
         return self._with_browser_id(result, connection)
 
     async def snapshot(

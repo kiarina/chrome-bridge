@@ -48,6 +48,8 @@ const LEGACY_RETAINED_DIALOG_KEY = "retainedDialog";
 const TAB_WAIT_MS = 10_000;
 const UI_SYNC_WAIT_MS = 1_000;
 const SCREENSHOT_TIMEOUT_MS = 10_000;
+// Leaves the longest wait (10 s) within the 15 s a server gives a command.
+const REVIVE_WAIT_MS = 4_000;
 const CONTENT_RUNTIME_FILE = "dist/content-runtime.js";
 const NAVIGATION_TIMEOUT_MS = 10_000;
 const RECORDED_NAVIGATION_TIMEOUT_MS = 7_000;
@@ -128,13 +130,27 @@ async function getTargetTabId() {
     await chrome.tabs.get(tabId);
     return tabId;
   } catch {
-    if ((await currentTabId(tabId)) !== tabId) return getTargetTabId();
+    // Written while Chrome replaced the tab: follow it once, and store that.
+    const current = await currentTabId(tabId);
+    if (current !== tabId && (await tabExists(current))) {
+      await chrome.storage.session.set({ [TARGET_TAB_KEY]: current });
+      return current;
+    }
     await chrome.storage.session.remove([
       TARGET_TAB_KEY,
       refEpochKey(tabId),
       operatingKey(tabId),
     ]);
     return null;
+  }
+}
+
+async function tabExists(tabId) {
+  try {
+    await chrome.tabs.get(tabId);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -450,17 +466,21 @@ async function runPageOperation(
 }
 
 // Chrome discards background tabs to save memory. Their page is gone, so it is
-// loaded again, as when the person returns to the tab.
+// loaded again, as when the person returns to the tab. A page that takes long
+// goes on loading while the caller is told to come back.
 async function reviveDiscardedTab(tabId) {
   if (!(await chrome.tabs.get(tabId)).discarded) return;
   await clearRefEpoch(tabId);
   await chrome.tabs.reload(tabId);
-  const deadline = Date.now() + NAVIGATION_TIMEOUT_MS;
+  const deadline = Date.now() + REVIVE_WAIT_MS;
   while (Date.now() < deadline) {
     const tab = await chrome.tabs.get(tabId);
     if (!tab.discarded && tab.status === "complete") return;
     await waitMilliseconds(100);
   }
+  throw new Error(
+    `Busy: tab ${tabId} is loading again, because Chrome had discarded it to save memory. Nothing was sent; try again shortly.`,
+  );
 }
 
 async function runInTab(page, operation) {
@@ -473,6 +493,13 @@ async function runInTab(page, operation) {
     try {
       await reviveDiscardedTab(tabId);
       return { result: await operation(page) };
+    } catch (error) {
+      const current = await currentTabId(tabId);
+      if (current === tabId) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Operation outcome unknown: Chrome replaced the tab during the operation; it is now tab ${current}. Its page is loaded again by the next operation. (${detail})`,
+      );
     } finally {
       await finishOperating(page, !retainedDialogs.has(tabId));
     }
@@ -602,13 +629,16 @@ async function contentRuntimeResponds(tabId, timeoutMs = 500) {
 }
 
 // The open dialog of a tab, or the tab's page once an interrupted dialog is gone.
+// Null when neither is left.
 async function retainedDialogState(tabId) {
   const held = retainedDialogs.get(tabId);
   if (held?.responding) {
     throw new BusyError(`browser dialog ${held.state.dialog.ref}`);
   }
   if (held && !held.terminalError) return held.state;
-  const marker = (await getRetainedDialogMarker(tabId)) || {
+  const stored = await getRetainedDialogMarker(tabId);
+  if (!stored && !held) return null;
+  const marker = stored || {
     tabId,
     named: held.page.named,
     state: held.state,
@@ -2584,15 +2614,18 @@ async function executeCommand(type, params) {
             ? currentTabId(params.tabId)
             : null;
       const open = await dialogTabId();
-      if (open !== null) return retainedDialogState(open);
+      const state = open === null ? null : await retainedDialogState(open);
+      if (state) return state;
       try {
         return await runPageOperation(params, (page) => captureSnapshot(page));
       } catch (error) {
         // The operation this one waited for opened a dialog.
         const opened =
           error instanceof DialogOpenError ? await dialogTabId() : null;
-        if (opened === null) throw error;
-        return retainedDialogState(opened);
+        const shown =
+          opened === null ? null : await retainedDialogState(opened);
+        if (!shown) throw error;
+        return shown;
       }
     }
     case "page.click": {

@@ -261,7 +261,10 @@ test("every page tool acts in the tab it names", async () => {
 });
 
 test("calls that name no tab keep the order they were sent in", async () => {
-  await withClients(async ({ shared, target }) => {
+  await withClients(async ({ a, shared, target }) => {
+    // Also in a tab that someone named before it was selected.
+    await a.call("browser_snapshot", { tab_id: target.id });
+    await shared("browser_tab_select", { tab_id: target.id });
     const order = [];
     const sent = [
       ["browser_wait", { time: 1 }],
@@ -623,7 +626,7 @@ for (const [ids, args] of [
 ]) {
   test(`a discarded tab stays the same tab (${ids})`, async () => {
     await withClients(
-      async ({ a, profile, shared, target }) => {
+      async ({ a, fixture, profile, shared, target }) => {
         const discard = (tabId) =>
           profile.worker.evaluate(async (id) => (await chrome.tabs.discard(id)).id, tabId);
         const newIds = ids === "new IDs";
@@ -645,7 +648,7 @@ for (const [ids, args] of [
         expect(clicked.snapshot).toContain("Updated A");
 
         // Again, and every ID it had still names it.
-        const third = await discard(second);
+        let third = await discard(second);
         expect(new Set((await listed(third)).previousIds)).toEqual(
           new Set(newIds ? [a.tabId, second] : []),
         );
@@ -660,6 +663,32 @@ for (const [ids, args] of [
         const shown = await shared("browser_snapshot");
         expect(shown.url).toContain("/a");
         expect(shown.tabId).toBeUndefined();
+        // Selecting a tab just as Chrome replaces it can store the earlier ID.
+        await profile.worker.evaluate(
+          (tabId) => chrome.storage.session.set({ targetTabId: tabId }),
+          target.id,
+        );
+        expect((await shared("browser_snapshot")).url).toBe(shown.url);
+        expect((await listed(targetId)).targeted).toBe(true);
+
+        // Replaced in the middle of an operation: the tab is not taken for closed.
+        if (newIds) {
+          const wait = a.inTab("browser_wait", { time: 2 }).catch((error) => error.message);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          third = await discard(third);
+          expect(await wait).toMatch(
+            new RegExp(`Operation outcome unknown: .* now tab ${third}`),
+          );
+          expect((await a.inTab("browser_snapshot")).tabId).toBe(third);
+        }
+
+        // A page that loads slowly goes on loading while the caller comes back.
+        await a.inTab("browser_navigate", { url: `${fixture.baseUrl}/timeout-a` });
+        third = await discard(third);
+        await expect(a.inTab("browser_snapshot")).rejects.toThrow(
+          /Busy: tab \d+ is loading again/,
+        );
+        expect((await a.inTab("browser_snapshot")).url).toContain("/timeout-a");
 
         // A closed tab is closed, whichever ID names it.
         await a.call("browser_tab_close", { tab_id: a.tabId });
