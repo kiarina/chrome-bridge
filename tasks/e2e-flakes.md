@@ -27,9 +27,9 @@
 ## Seen on 2026-12-31
 
 - Baseline of the released 0.6.0 extension and servers, Playwright 1.66.1, on a machine
-  under heavy load from other work. `multiple-profiles.spec.js:264` failed in 1 of 7 runs
-  (recorded navigation, "Not attached to an active page"), `dialog-probe.spec.js:195` in 2
-  of 11. Nothing else failed
+  under heavy load from other work. `multiple-profiles.spec.js:264` failed in 2 of 8 runs
+  (one a recorded navigation, "Not attached to an active page"), `dialog-probe.spec.js:195`
+  in 2 of 12. Nothing else failed
 - With named tabs (extension 0.7.0, unreleased): all 17 tests passed once with each server
 
 ## Next
