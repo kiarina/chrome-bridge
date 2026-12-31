@@ -6,6 +6,8 @@ here. The format is based on
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
 ### Added
 
 - Every page tool accepts an optional `tab_id`: the call acts on that tab instead of the

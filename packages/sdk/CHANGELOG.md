@@ -6,12 +6,19 @@ here. The format is based on
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
 ### Added
 
 - Page methods accept `tab_id` as their last argument, and `browser_tab_open` and
   `browser_tab_activate` accept `set_target`. Both need extension 0.7.0.
 - `Tab.previous_ids`, and `tab_id` on snapshots, dialogs, key and wait results: the current
   ID of the tab a call named, which Chrome may change.
+
+### Changed
+
+- Requires `chrome-bridge-mcp>=0.7,<0.8`. A session holds the shared target instead of the
+  whole browser: calls of other clients that name a tab run beside it.
 
 ## [0.6.0] - 2026-10-15
 

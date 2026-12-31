@@ -30,6 +30,9 @@ does not change, and are fixed.
 
 ## Next
 
+- On Windows, a recording of a background tab gets 1 to 6 frames per second, also with 0.6.0
+  (macOS: 11). Try the changing pixel that screenshots use, or focus emulation while
+  recording, and check that neither shows in the video nor changes the page
 - Find the step that waits (debugger attach, `Page.captureScreenshot`, or the content
   runtime's timers after focus emulation ends)
 - Consider keeping focus emulation on until the operation's DOM wait and snapshot end, or

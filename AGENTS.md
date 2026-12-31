@@ -86,9 +86,9 @@ package との共存を壊すためです。「次の major が出たら壊れ�
 にコメントとして書き、下の一覧にも記載してください。解除に判断が要るものは `tasks/` に
 移行タスクを作り、コメントからそのファイルを指してください。
 
-### 現在維持している上限（2026-10-15 時点）
+### 現在維持している上限（2026-12-31 時点）
 
-- `packages/sdk`: `chrome-bridge-mcp>=0.6,<0.7`
+- `packages/sdk`: `chrome-bridge-mcp>=0.7,<0.8`
   — 第三者 package への制約ではなく、このリポジトリから同時に release する 2 つの
   distribution の lockstep。`scripts/validate_static.py` が server と SDK の version 一致を
   検査するため、片方だけ別 minor に進むことはない。version を上げるときは両方同時に上げる。
@@ -152,7 +152,7 @@ docs 参照ガイドと同じく、ファイルの追加・削除のたびにこ
 ### 次に着手・進行中
 
 - [1 つの Chrome の別々のタブを、複数のクライアントが同時に使えるようにする](tasks/concurrent-tab-clients.md)
-  — ページの操作に任意の `tab_id`。形はオーナーが了承（2026-12-31）。拡張機能と両方のサーバーを実装中
+  — ページの操作に任意の `tab_id`。実装・レビュー・窓のある Chrome での確かめは済み。0.7.0 の公開の直前（2026-12-31）
 - [重い負荷の下で、裏のタブの操作が止まる原因を調べる](tasks/background-tab-stalls.md)
   — 公開版 0.6.0 でも出る。Playwright の E2E では出ない（2026-12-31）
 - [隔離した Chromium の E2E の揺らぎを減らす](tasks/e2e-flakes.md)

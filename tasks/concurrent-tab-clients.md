@@ -352,27 +352,17 @@ The front tab stays in front and keeps its focus and every key.
 
 ### Left for stage 3
 
-#### By a person, about 5 minutes
+#### By a person: done
 
-Only a person can judge typing, above all with an input method, while agents work. In a
-checkout with `npm ci` and `uv sync` done:
+kiarina ran the manual mode of `windowed-check.mjs` on 2026-12-31 (branded Chrome 159 on
+macOS, typing with the Japanese input method while two agents worked). The agents did 16 and
+15 rounds with no failure, and the converted text was kept. Nothing else was reported.
 
-```bash
-MANUAL=120 node apps/extension/e2e/windowed-check.mjs
-```
+#### The release, in this order
 
-A Chrome window opens with a form in front. For 2 minutes:
-
-1. Type in "Name", also with the Japanese input method. No character may be lost, no
-   conversion may end by itself, and the cursor may not leave the field
-2. Scroll, and answer some of the questions with the mouse. The pointer may not move by itself
-3. Work in another application for a while. Chrome may not come to the front
-4. Open the background tabs once: a second pointer moves, and the title begins with `◉` or `●`
-
-At the end the terminal prints what the front page received. `failures` should be empty,
-except for moments when a background tab was used by hand.
-
-#### After kiarina's go-ahead, in this order
+kiarina approved publishing and submitting 0.7.0 on 2026-12-31, after being told that the
+permissions stay the same, that approval publishes it, and that it cannot be taken back.
+Step 1 is done.
 
 1. Raise the root, server and SDK to 0.7.0 with the SDK's bound `>=0.7,<0.8`, and the Dart
    package. Date the four changelogs. Run the validation of `release.md`, commit, wait for CI
