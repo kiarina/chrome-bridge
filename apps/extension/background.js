@@ -18,6 +18,7 @@ import {
   observeTargetDownload,
   validateDownloadTimeout,
 } from "./download.js";
+import { BusyError, Lane, LaneMap } from "./lanes.js";
 import { fitWithinMediaBounds } from "./media-sizing.js";
 import {
   currentViewportScreenshotParams,
@@ -32,11 +33,13 @@ const HEARTBEAT_INTERVAL_MS = 20_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const RECONNECT_ALARM_NAME = "chrome-bridge-connection-retry";
 const TARGET_TAB_KEY = "targetTabId";
-const OPERATING_TAB_KEY = "operatingTabId";
-const OPERATING_TOKEN_KEY = "operatingToken";
+const OPERATING_KEY_PREFIX = "operating:";
 const SNAPSHOT_GENERATION_KEY = "snapshotGeneration";
 const REF_EPOCH_KEY_PREFIX = "refEpoch:";
-const RETAINED_DIALOG_KEY = "retainedDialog";
+const RETAINED_DIALOG_KEY_PREFIX = "retainedDialog:";
+// One browser-wide marker, as extensions up to 0.6 stored it.
+const LEGACY_RETAINED_DIALOG_KEY = "retainedDialog";
+const TAB_WAIT_MS = 10_000;
 const CONTENT_RUNTIME_FILE = "dist/content-runtime.js";
 const NAVIGATION_TIMEOUT_MS = 10_000;
 const RECORDED_NAVIGATION_TIMEOUT_MS = 7_000;
@@ -76,8 +79,12 @@ let reconnectAttempt = 0;
 let intentionallyDisconnected = false;
 let connectPromise;
 let snapshotGenerationQueue = Promise.resolve();
-let pageOperationQueue = Promise.resolve();
-let retainedDialogOperation;
+// Operations on the shared target run in arrival order; the operations of one
+// tab run one at a time, whichever way they name it.
+const sharedLane = new Lane();
+const tabLanes = new LaneMap();
+// Browser dialogs that hold their operation's debugger session, by tab.
+const retainedDialogs = new Map();
 
 async function loadConfig() {
   const stored = await chrome.storage.local.get(["serverUrl"]);
@@ -115,8 +122,7 @@ async function getTargetTabId() {
     await chrome.storage.session.remove([
       TARGET_TAB_KEY,
       refEpochKey(tabId),
-      OPERATING_TAB_KEY,
-      OPERATING_TOKEN_KEY,
+      operatingKey(tabId),
     ]);
     return null;
   }
@@ -138,11 +144,7 @@ async function setTargetTabId(tabId) {
 async function clearTargetTabIfClosed(tabId) {
   const stored = await chrome.storage.session.get(TARGET_TAB_KEY);
   if (stored[TARGET_TAB_KEY] === tabId) {
-    await chrome.storage.session.remove([
-      TARGET_TAB_KEY,
-      OPERATING_TAB_KEY,
-      OPERATING_TOKEN_KEY,
-    ]);
+    await chrome.storage.session.remove(TARGET_TAB_KEY);
   }
 }
 
@@ -159,24 +161,22 @@ async function ensureNavigationTarget() {
 
 async function handleTabRemoved(tabId) {
   await clearRefEpoch(tabId);
+  await chrome.storage.session.remove(operatingKey(tabId));
   await clearTargetTabIfClosed(tabId);
-  if (retainedDialogOperation?.tabId === tabId) {
-    const held = retainedDialogOperation;
-    retainedDialogOperation = undefined;
-    held.observer.cleanup();
-    await held.session.close();
-  }
-  const marker = await getRetainedDialogMarker();
-  if (marker?.tabId === tabId) await clearRetainedDialogMarker();
+  await discardRetainedDialog(tabId);
+}
+
+function operatingKey(tabId) {
+  return `${OPERATING_KEY_PREFIX}${tabId}`;
 }
 
 async function agentUiStateForTab(tabId) {
   const stored = await chrome.storage.session.get([
     TARGET_TAB_KEY,
-    OPERATING_TAB_KEY,
+    operatingKey(tabId),
   ]);
-  if (stored[TARGET_TAB_KEY] !== tabId) return "off";
-  return stored[OPERATING_TAB_KEY] === tabId ? "operating" : "target";
+  if (stored[operatingKey(tabId)]) return "operating";
+  return stored[TARGET_TAB_KEY] === tabId ? "target" : "off";
 }
 
 async function syncAgentUiForTab(tabId) {
@@ -198,23 +198,13 @@ async function syncAgentUiForTab(tabId) {
   }
 }
 
-async function beginOperatingTarget(tabId) {
-  const token = crypto.randomUUID();
-  await chrome.storage.session.set({
-    [OPERATING_TAB_KEY]: tabId,
-    [OPERATING_TOKEN_KEY]: token,
-  });
+async function beginOperating(tabId) {
+  await chrome.storage.session.set({ [operatingKey(tabId)]: true });
   await syncAgentUiForTab(tabId);
-  return token;
 }
 
-async function finishOperatingTarget(tabId, token, syncUi = true) {
-  const stored = await chrome.storage.session.get(OPERATING_TOKEN_KEY);
-  if (stored[OPERATING_TOKEN_KEY] !== token) return;
-  await chrome.storage.session.remove([
-    OPERATING_TAB_KEY,
-    OPERATING_TOKEN_KEY,
-  ]);
+async function finishOperating(tabId, syncUi = true) {
+  await chrome.storage.session.remove(operatingKey(tabId));
   if (!syncUi) return;
   await syncAgentUiForTab(tabId);
   const currentTargetTabId = await getTargetTabId();
@@ -224,10 +214,10 @@ async function finishOperatingTarget(tabId, token, syncUi = true) {
 }
 
 async function recoverAgentUiState() {
-  await chrome.storage.session.remove([
-    OPERATING_TAB_KEY,
-    OPERATING_TOKEN_KEY,
-  ]);
+  const stored = await chrome.storage.session.get(null);
+  await chrome.storage.session.remove(
+    Object.keys(stored).filter((key) => key.startsWith(OPERATING_KEY_PREFIX)),
+  );
   const targetTabId = await getTargetTabId();
   if (targetTabId !== null) await syncAgentUiForTab(targetTabId);
 }
@@ -288,53 +278,103 @@ function nextSnapshotGeneration() {
   return next;
 }
 
-function runPageOperation(operation, { ensureTarget = false } = {}) {
-  const next = pageOperationQueue.then(async () => {
-    if (retainedDialogOperation || (await getRetainedDialogMarker())) {
-      throw new Error(
-        "A browser dialog is open. Call browser_snapshot and browser_dialog_respond before another page action.",
-      );
-    }
-    if (ensureTarget) await ensureNavigationTarget();
-    const tabId = await getTargetTabId();
-    const token = tabId === null ? null : await beginOperatingTarget(tabId);
-    try {
-      return await operation();
-    } finally {
-      if (token !== null) {
-        await finishOperatingTarget(
-          tabId,
-          token,
-          retainedDialogOperation?.tabId !== tabId,
-        );
-      }
-    }
-  });
-  pageOperationQueue = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
+// The page an operation works on, decided once when it starts.
+//   tabId     its tab
+//   deadline  until when it may wait for something another operation uses
+async function sharedPage({ ensureTarget = false } = {}) {
+  if (ensureTarget) await ensureNavigationTarget();
+  const tabId = await getTargetTabId();
+  if (tabId === null) {
+    throw new Error(
+      "Target tab is not selected. Call browser_tab_select with a tab ID first.",
+    );
+  }
+  return { tabId, deadline: Date.now() + TAB_WAIT_MS };
 }
 
-async function getRetainedDialogMarker() {
-  const stored = await chrome.storage.local.get(RETAINED_DIALOG_KEY);
-  const marker = stored[RETAINED_DIALOG_KEY];
-  if (
-    !marker ||
-    !Number.isInteger(marker.tabId) ||
-    !marker.state ||
-    marker.state.pageState !== "browser-dialog"
-  ) {
-    return null;
+async function runPageOperation(operation, { ensureTarget = false } = {}) {
+  const release = await sharedLane.acquire("the target tab");
+  try {
+    // With no target (an extension reload clears it) the dialog left behind
+    // still has to be answered or recovered first.
+    if ((await sharedDialogTabId()) !== null) throw new DialogOpenError();
+    return await runInTab(await sharedPage({ ensureTarget }), operation);
+  } finally {
+    release();
   }
-  return marker;
+}
+
+function runInTab(page, operation) {
+  const { tabId } = page;
+  return tabLanes.run(tabId, `tab ${tabId}`, page.deadline, async () => {
+    if (await hasRetainedDialog(tabId)) throw new DialogOpenError();
+    await beginOperating(tabId);
+    try {
+      return await operation(page);
+    } finally {
+      await finishOperating(tabId, !retainedDialogs.has(tabId));
+    }
+  });
+}
+
+class DialogOpenError extends Error {
+  constructor() {
+    super(
+      "A browser dialog is open. Call browser_snapshot and browser_dialog_respond before another page action.",
+    );
+    this.name = "DialogOpenError";
+  }
+}
+
+function retainedDialogKey(tabId) {
+  return `${RETAINED_DIALOG_KEY_PREFIX}${tabId}`;
+}
+
+function isRetainedDialogMarker(marker) {
+  return (
+    Boolean(marker) &&
+    Number.isInteger(marker.tabId) &&
+    marker.state?.pageState === "browser-dialog"
+  );
+}
+
+async function getRetainedDialogMarkers() {
+  const stored = await chrome.storage.local.get(null);
+  return Object.entries(stored)
+    .filter(
+      ([key, marker]) =>
+        (key === LEGACY_RETAINED_DIALOG_KEY ||
+          key.startsWith(RETAINED_DIALOG_KEY_PREFIX)) &&
+        isRetainedDialogMarker(marker),
+    )
+    .map(([, marker]) => marker);
+}
+
+async function getRetainedDialogMarker(tabId) {
+  const markers = await getRetainedDialogMarkers();
+  return markers.find((marker) => marker.tabId === tabId) ?? null;
+}
+
+async function hasRetainedDialog(tabId) {
+  return (
+    retainedDialogs.has(tabId) || (await getRetainedDialogMarker(tabId)) !== null
+  );
+}
+
+// The tab whose dialog stands in front of the shared target, or null.
+async function sharedDialogTabId() {
+  const targetTabId = await getTargetTabId();
+  if (targetTabId !== null) {
+    return (await hasRetainedDialog(targetTabId)) ? targetTabId : null;
+  }
+  return (await getRetainedDialogMarkers())[0]?.tabId ?? null;
 }
 
 async function persistRetainedDialogOperation(held, status = "active", reason) {
+  const { tabId } = held.page;
   await chrome.storage.local.set({
-    [RETAINED_DIALOG_KEY]: {
-      tabId: held.tabId,
+    [retainedDialogKey(tabId)]: {
+      tabId,
       state: held.state,
       status,
       ...(reason ? { reason } : {}),
@@ -342,8 +382,42 @@ async function persistRetainedDialogOperation(held, status = "active", reason) {
   });
 }
 
-async function clearRetainedDialogMarker() {
-  await chrome.storage.local.remove(RETAINED_DIALOG_KEY);
+async function clearRetainedDialogMarker(tabId) {
+  await chrome.storage.local.remove(retainedDialogKey(tabId));
+  const legacy = (await chrome.storage.local.get(LEGACY_RETAINED_DIALOG_KEY))[
+    LEGACY_RETAINED_DIALOG_KEY
+  ];
+  if (legacy?.tabId === tabId) {
+    await chrome.storage.local.remove(LEGACY_RETAINED_DIALOG_KEY);
+  }
+}
+
+async function clearAllRetainedDialogMarkers() {
+  const stored = await chrome.storage.local.get(null);
+  await chrome.storage.local.remove(
+    Object.keys(stored).filter(
+      (key) =>
+        key === LEGACY_RETAINED_DIALOG_KEY ||
+        key.startsWith(RETAINED_DIALOG_KEY_PREFIX),
+    ),
+  );
+}
+
+// Forgets the dialog of a closed tab.
+async function discardRetainedDialog(tabId) {
+  const held = retainedDialogs.get(tabId);
+  if (held) {
+    retainedDialogs.delete(tabId);
+    held.observer.cleanup();
+    await held.session.close();
+  }
+  await clearRetainedDialogMarker(tabId);
+}
+
+function forgetRetainedDialog(held) {
+  if (held && retainedDialogs.get(held.page.tabId) === held) {
+    retainedDialogs.delete(held.page.tabId);
+  }
 }
 
 async function contentRuntimeResponds(tabId, timeoutMs = 500) {
@@ -360,6 +434,18 @@ async function contentRuntimeResponds(tabId, timeoutMs = 500) {
   }
 }
 
+// The open dialog of a tab, or the tab's page once an interrupted dialog is gone.
+async function retainedDialogState(tabId) {
+  const held = retainedDialogs.get(tabId);
+  if (held && !held.terminalError) return held.state;
+  const marker = (await getRetainedDialogMarker(tabId)) || {
+    tabId,
+    state: held.state,
+    status: "interrupted",
+  };
+  return recoverInterruptedDialogState(marker, held);
+}
+
 async function recoverInterruptedDialogState(marker, liveOperation) {
   let tabExists = true;
   try {
@@ -368,8 +454,8 @@ async function recoverInterruptedDialogState(marker, liveOperation) {
     tabExists = false;
   }
   if (!tabExists) {
-    if (retainedDialogOperation === liveOperation) retainedDialogOperation = undefined;
-    await clearRetainedDialogMarker();
+    forgetRetainedDialog(liveOperation);
+    await clearRetainedDialogMarker(marker.tabId);
     throw new Error("The target tab closed after its browser dialog session ended");
   }
   if (!(await contentRuntimeResponds(marker.tabId))) {
@@ -378,11 +464,11 @@ async function recoverInterruptedDialogState(marker, liveOperation) {
       `Browser dialog response session was interrupted${reason}. Answer the dialog manually or close its target tab, then call browser_snapshot again.`,
     );
   }
-  if (retainedDialogOperation === liveOperation) retainedDialogOperation = undefined;
+  forgetRetainedDialog(liveOperation);
   liveOperation?.observer.cleanup();
-  await clearRetainedDialogMarker();
+  await clearRetainedDialogMarker(marker.tabId);
   await setTargetTabId(marker.tabId);
-  return captureSnapshotForTarget(marker.tabId);
+  return captureSnapshot(await sharedPage());
 }
 
 function matchesDebuggee(source, debuggee) {
@@ -480,15 +566,15 @@ async function closeRetainedDialogOperation(held) {
     // Target closure, navigation, or external detach can disable Page first.
   }
   await held.session.close();
-  if (retainedDialogOperation === held) retainedDialogOperation = undefined;
-  await clearRetainedDialogMarker();
+  forgetRetainedDialog(held);
+  await clearRetainedDialogMarker(held.page.tabId);
 }
 
 function watchManualDialogResponse(held, entry) {
   void entry.closed.then(async () => {
     await Promise.resolve();
     if (
-      retainedDialogOperation !== held ||
+      retainedDialogs.get(held.page.tabId) !== held ||
       held.entry !== entry ||
       held.responding
     ) {
@@ -505,7 +591,7 @@ function watchManualDialogResponse(held, entry) {
 
 function watchRetainedDebuggerDetach(held) {
   void held.observer.detached.then(async (reason) => {
-    if (retainedDialogOperation !== held) return;
+    if (retainedDialogs.get(held.page.tabId) !== held) return;
     held.terminalError = new Error(
       `Browser dialog debugger session detached: ${reason}`,
     );
@@ -522,7 +608,7 @@ async function advanceRetainedDialogOperation(held) {
   ]);
   if (outcome.kind === "dialog") {
     held.entry = outcome.entry;
-    held.state = await dialogSnapshot(held.tabId, outcome.entry);
+    held.state = await dialogSnapshot(held.page.tabId, outcome.entry);
     await persistRetainedDialogOperation(held);
     watchManualDialogResponse(held, outcome.entry);
     return held.state;
@@ -547,7 +633,7 @@ async function advanceRetainedDialogOperation(held) {
       return { ...operationState, recording: operationResult.recording };
     }
     return {
-      ...(await captureSnapshotForTarget(held.tabId)),
+      ...(await captureSnapshot(held.page)),
       recording: operationResult.recording,
     };
   }
@@ -570,17 +656,12 @@ async function advanceRetainedDialogOperation(held) {
   ) {
     return operationResult;
   }
-  return captureSnapshotForTarget(held.tabId);
+  return captureSnapshot(held.page);
 }
 
-async function runDialogAwareTargetOperation(operation) {
-  if (retainedDialogOperation) {
-    throw new Error(
-      "A browser dialog is open. Call browser_snapshot and browser_dialog_respond before another page action.",
-    );
-  }
-  const tab = await getTargetTab();
-  const session = await openDebuggerSession(tab.id);
+async function runDialogAware(page, operation) {
+  const { tabId } = page;
+  const session = await openDebuggerSession(tabId);
   const observer = observeJavaScriptDialogs(session);
   try {
     await session.run(
@@ -597,16 +678,16 @@ async function runDialogAwareTargetOperation(operation) {
       return outcome.value;
     }
     const held = {
-      tabId: tab.id,
+      page,
       session,
       observer,
       operationOutcome,
       entry: outcome.entry,
-      state: await dialogSnapshot(tab.id, outcome.entry),
+      state: await dialogSnapshot(tabId, outcome.entry),
       responding: false,
       terminalError: undefined,
     };
-    retainedDialogOperation = held;
+    retainedDialogs.set(tabId, held);
     await persistRetainedDialogOperation(held);
     watchManualDialogResponse(held, outcome.entry);
     watchRetainedDebuggerDetach(held);
@@ -616,7 +697,7 @@ async function runDialogAwareTargetOperation(operation) {
     await session.close();
     throw error;
   } finally {
-    if (!retainedDialogOperation || retainedDialogOperation.session !== session) {
+    if (retainedDialogs.get(tabId)?.session !== session) {
       observer.cleanup();
       try {
         await session.run(
@@ -632,20 +713,18 @@ async function runDialogAwareTargetOperation(operation) {
 }
 
 async function respondToBrowserDialog(params) {
-  const held = retainedDialogOperation;
-  if (!held) throw new Error("No browser dialog is open");
-  if (held.terminalError) throw held.terminalError;
+  if (retainedDialogs.size === 0) throw new Error("No browser dialog is open");
   if (typeof params.dialogRef !== "string") {
     throw new Error("dialog_ref must be returned by browser_snapshot");
   }
-  const match = DIALOG_REF_PATTERN.exec(params.dialogRef);
-  if (
-    !match ||
-    Number(match[1]) !== held.state.generation ||
-    params.dialogRef !== held.state.dialog.ref
-  ) {
-    throw new Error(`Stale browser dialog ref: ${params.dialogRef}`);
-  }
+  // A dialog ref is unique in the browser, so it finds its own tab.
+  const held = DIALOG_REF_PATTERN.test(params.dialogRef)
+    ? [...retainedDialogs.values()].find(
+        ({ state }) => state.dialog.ref === params.dialogRef,
+      )
+    : undefined;
+  if (!held) throw new Error(`Stale browser dialog ref: ${params.dialogRef}`);
+  if (held.terminalError) throw held.terminalError;
   if (!held.state.dialog.actions.includes(params.action)) {
     throw new Error(
       `${params.action} is not valid for a ${held.state.dialog.type} dialog`,
@@ -672,7 +751,7 @@ async function respondToBrowserDialog(params) {
     await held.entry.closed;
     return await advanceRetainedDialogOperation(held);
   } catch (error) {
-    if (retainedDialogOperation !== held) throw error;
+    if (retainedDialogs.get(held.page.tabId) !== held) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     const interrupted = new Error(
       `Browser dialog debugger session is unavailable: ${detail}`,
@@ -687,16 +766,10 @@ async function respondToBrowserDialog(params) {
   }
 }
 
-async function runOptionallyRecordedTargetOperation(
-  params,
-  operation,
-  session = undefined,
-) {
+async function runOptionallyRecorded(page, params, operation, session) {
   if (params.videoFilename === undefined) return operation(session);
-  let selectedTab;
   try {
-    selectedTab = await getTargetTab();
-    await requireUnchangedTarget(selectedTab.id);
+    await requirePage(page);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
@@ -704,26 +777,16 @@ async function runOptionallyRecordedTargetOperation(
     );
   }
   return recordTargetOperation({
-    tabId: selectedTab.id,
+    tabId: page.tabId,
     filename: params.videoFilename,
     session,
     operation: async (session, captureOperationFrame) => {
-      await requireUnchangedTarget(selectedTab.id);
-      return runWithRecordedTargetOutcome(selectedTab.id, () =>
+      await requirePage(page);
+      return runWithRecordedOutcome(page, () =>
         operation(session, captureOperationFrame),
       );
     },
   });
-}
-
-async function getTargetTab() {
-  const tabId = await getTargetTabId();
-  if (tabId === null) {
-    throw new Error(
-      "Target tab is not selected. Call browser_tab_select with a tab ID first.",
-    );
-  }
-  return chrome.tabs.get(tabId);
 }
 
 function contentRuntimeUrl(tab) {
@@ -789,32 +852,30 @@ async function stopTimedOutNavigation(tabId) {
   }
 }
 
-async function requireUnchangedTarget(tabId) {
-  if ((await getTargetTabId()) !== tabId) {
+// Fails when the operation's page is no longer the one it started on.
+async function requirePage(page) {
+  if ((await getTargetTabId()) !== page.tabId) {
     throw new Error(
       "Target tab changed while the page operation was waiting to run",
     );
   }
 }
 
-async function targetLifecycleChanged(tabId) {
-  if ((await getTargetTabId()) !== tabId) return true;
+async function pageWasLost(page) {
   try {
-    await chrome.tabs.get(tabId);
+    await requirePage(page);
+    await chrome.tabs.get(page.tabId);
     return false;
   } catch {
     return true;
   }
 }
 
-async function runWithRecordedTargetOutcome(tabId, operation) {
+async function runWithRecordedOutcome(page, operation) {
   try {
     return await operation();
   } catch (error) {
-    if (
-      error instanceof NavigationDeadlineError ||
-      (await targetLifecycleChanged(tabId))
-    ) {
+    if (error instanceof NavigationDeadlineError || (await pageWasLost(page))) {
       throw new OperationOutcomeUnknownError(error);
     }
     throw error;
@@ -907,13 +968,14 @@ function validateDragPoints(result) {
   };
 }
 
-async function captureSnapshotForTarget(
-  tabId,
+async function captureSnapshot(
+  page,
   deadline = Date.now() + NAVIGATION_TIMEOUT_MS,
 ) {
+  const { tabId } = page;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await waitForContentRuntimeTab(tabId, deadline);
-    await requireUnchangedTarget(tabId);
+    await requirePage(page);
     await ensureContentRuntime(tabId);
     // No current refs for this tab (its first snapshot, a navigation, a
     // dialog): start a new ref epoch, so no ref from before is accepted again
@@ -929,7 +991,7 @@ async function captureSnapshotForTarget(
       generation,
     );
     const currentTab = await chrome.tabs.get(tabId);
-    await requireUnchangedTarget(tabId);
+    await requirePage(page);
     if (currentTab.status === "complete" && currentTab.url === result.url) {
       // Refs carry the document's epoch, not this snapshot's generation:
       // they stay current across snapshots, and across target switches,
@@ -1274,20 +1336,19 @@ async function waitAfterPageOperation(tabId) {
   await waitForContentRuntimeTab(tabId);
 }
 
-async function clickTarget(params, session = undefined) {
+async function clickTarget(page, params, session = undefined) {
   if (typeof params.element !== "string" || !params.element.trim()) {
     throw new Error("element must be a non-empty human-readable description");
   }
 
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   await requireCurrentAriaRef(tab.id, params.ref);
 
   if (session) {
     const point = await prepareRefPoint(
-      tab,
+      page,
       "chrome-bridge.click.prepare",
       params.ref,
     );
@@ -1301,7 +1362,7 @@ async function clickTarget(params, session = undefined) {
   } else {
     await runWithDebugger(tab.id, async (debuggee) => {
       const point = await prepareRefPoint(
-        tab,
+        page,
         "chrome-bridge.click.prepare",
         params.ref,
       );
@@ -1310,8 +1371,8 @@ async function clickTarget(params, session = undefined) {
     });
   }
   await waitAfterPageOperation(tab.id);
-  await requireUnchangedTarget(tab.id);
-  return captureSnapshotForTarget(tab.id);
+  await requirePage(page);
+  return captureSnapshot(page);
 }
 
 function requireElementParams(params) {
@@ -1320,34 +1381,34 @@ function requireElementParams(params) {
   }
 }
 
-async function getCurrentRefTarget(params) {
+async function getCurrentRefTarget(page, params) {
   requireElementParams(params);
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   await requireCurrentAriaRef(tab.id, params.ref);
   return tab;
 }
 
-async function finishSnapshotOperation(tabId) {
-  await waitAfterPageOperation(tabId);
-  await requireUnchangedTarget(tabId);
-  return captureSnapshotForTarget(tabId);
+async function finishSnapshotOperation(page) {
+  await waitAfterPageOperation(page.tabId);
+  await requirePage(page);
+  return captureSnapshot(page);
 }
 
 // The point to send a ref's input to, checked to hit that element after the
 // cursor settled: a page that moved in between (a smooth scroll, a layout
 // shift) is measured again once, and is otherwise refused before any input,
 // so input never lands on another element than the ref.
-async function prepareRefPoint(tab, type, ref) {
+async function prepareRefPoint(page, type, ref) {
+  const { tabId } = page;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const response = await sendContentMessage(tab.id, { type, ref });
+    const response = await sendContentMessage(tabId, { type, ref });
     const point = validateClickPoint(response.result);
-    await requireUnchangedTarget(tab.id);
-    await requireCurrentAriaRef(tab.id, ref);
+    await requirePage(page);
+    await requireCurrentAriaRef(tabId, ref);
     await waitMilliseconds(point.settleMs);
-    if (await refAtPoint(tab.id, ref, point)) return point;
+    if (await refAtPoint(tabId, ref, point)) return point;
   }
   throw new Error(
     `Element for aria-ref moved away from its click point: ${ref}. Nothing was sent; take a new snapshot`,
@@ -1364,11 +1425,11 @@ async function refAtPoint(tabId, ref, point) {
   return response.result === true;
 }
 
-async function hoverTarget(params, session = undefined) {
-  const tab = await getCurrentRefTarget(params);
+async function hoverTarget(page, params, session = undefined) {
+  const tab = await getCurrentRefTarget(page, params);
   if (session) {
     const point = await prepareRefPoint(
-      tab,
+      page,
       "chrome-bridge.hover.prepare",
       params.ref,
     );
@@ -1381,17 +1442,18 @@ async function hoverTarget(params, session = undefined) {
   } else {
     await runWithDebugger(tab.id, async (debuggee) => {
       const point = await prepareRefPoint(
-        tab,
+        page,
         "chrome-bridge.hover.prepare",
         params.ref,
       );
       await dispatchMouseMove(debuggee, point);
     });
   }
-  return finishSnapshotOperation(tab.id);
+  return finishSnapshotOperation(page);
 }
 
 async function dragTarget(
+  page,
   params,
   session = undefined,
   captureOperationFrame = undefined,
@@ -1404,9 +1466,8 @@ async function dragTarget(
       throw new Error(`${name} must be a non-empty human-readable description`);
     }
   }
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   await requireCurrentAriaRef(tab.id, params.startRef);
   await requireCurrentAriaRef(tab.id, params.endRef);
@@ -1418,7 +1479,7 @@ async function dragTarget(
       endRef: params.endRef,
     });
     const points = validateDragPoints(response.result);
-    await requireUnchangedTarget(tab.id);
+    await requirePage(page);
     await requireCurrentAriaRef(tab.id, params.startRef);
     await requireCurrentAriaRef(tab.id, params.endRef);
     await waitMilliseconds(points.start.settleMs);
@@ -1444,7 +1505,7 @@ async function dragTarget(
         endRef: params.endRef,
       });
       const points = validateDragPoints(response.result);
-      await requireUnchangedTarget(tab.id);
+      await requirePage(page);
       await requireCurrentAriaRef(tab.id, params.startRef);
       await requireCurrentAriaRef(tab.id, params.endRef);
       await waitMilliseconds(points.start.settleMs);
@@ -1457,7 +1518,7 @@ async function dragTarget(
       );
     });
   }
-  return finishSnapshotOperation(tab.id);
+  return finishSnapshotOperation(page);
 }
 
 async function requireDragStart(tabId, ref, point) {
@@ -1468,8 +1529,8 @@ async function requireDragStart(tabId, ref, point) {
   }
 }
 
-async function typeTarget(params, session = undefined) {
-  const tab = await getCurrentRefTarget(params);
+async function typeTarget(page, params, session = undefined) {
+  const tab = await getCurrentRefTarget(page, params);
   if (typeof params.text !== "string") {
     throw new Error("text must be a string");
   }
@@ -1478,7 +1539,7 @@ async function typeTarget(params, session = undefined) {
   }
   if (session) {
     const point = await prepareRefPoint(
-      tab,
+      page,
       "chrome-bridge.type.prepare",
       params.ref,
     );
@@ -1496,7 +1557,7 @@ async function typeTarget(params, session = undefined) {
   } else {
     await runWithDebugger(tab.id, async (debuggee) => {
       const point = await prepareRefPoint(
-        tab,
+        page,
         "chrome-bridge.type.prepare",
         params.ref,
       );
@@ -1506,11 +1567,11 @@ async function typeTarget(params, session = undefined) {
       if (params.submit) await dispatchKeyChord(debuggee, "Enter");
     });
   }
-  return finishSnapshotOperation(tab.id);
+  return finishSnapshotOperation(page);
 }
 
-async function selectOptionTarget(params) {
-  const tab = await getCurrentRefTarget(params);
+async function selectOptionTarget(page, params) {
+  const tab = await getCurrentRefTarget(page, params);
   if (!Array.isArray(params.values) || params.values.length === 0) {
     throw new Error("values must contain at least one option value");
   }
@@ -1531,7 +1592,7 @@ async function selectOptionTarget(params) {
     throw new Error("Content runtime returned invalid select values");
   }
   await waitMilliseconds(point.settleMs);
-  await requireUnchangedTarget(tab.id);
+  await requirePage(page);
   await requireCurrentAriaRef(tab.id, params.ref);
   await showCursorPress(tab.id);
   await sendContentMessage(tab.id, {
@@ -1539,16 +1600,17 @@ async function selectOptionTarget(params) {
     ref: params.ref,
     values: selectedValues,
   });
-  await requireUnchangedTarget(tab.id);
-  return finishSnapshotOperation(tab.id);
+  await requirePage(page);
+  return finishSnapshotOperation(page);
 }
 
 async function uploadFilesTarget(
+  page,
   params,
   session = undefined,
   captureOperationFrame = undefined,
 ) {
-  const tab = await getCurrentRefTarget(params);
+  const tab = await getCurrentRefTarget(page, params);
   if (
     !Array.isArray(params.paths) ||
     params.paths.length === 0 ||
@@ -1560,7 +1622,7 @@ async function uploadFilesTarget(
 
   const preparedPoint = session
     ? await prepareRefPoint(
-        tab,
+        page,
         "chrome-bridge.click.prepare",
         params.ref,
       )
@@ -1569,7 +1631,7 @@ async function uploadFilesTarget(
   await runWithDebugger(tab.id, async (debuggee) => {
     const point =
       preparedPoint ??
-      (await prepareRefPoint(tab, "chrome-bridge.click.prepare", params.ref));
+      (await prepareRefPoint(page, "chrome-bridge.click.prepare", params.ref));
 
     const chooser = fileChooserOpened(debuggee);
     let changeBarrier;
@@ -1627,13 +1689,12 @@ async function uploadFilesTarget(
       }
     }
   }, true, session);
-  return finishSnapshotOperation(tab.id);
+  return finishSnapshotOperation(page);
 }
 
-async function pressKeyTarget(params, session = undefined) {
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+async function pressKeyTarget(page, params, session = undefined) {
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   await runWithDebugger(
     tab.id,
@@ -1642,7 +1703,7 @@ async function pressKeyTarget(params, session = undefined) {
     session,
   );
   await waitAfterPageOperation(tab.id);
-  await requireUnchangedTarget(tab.id);
+  await requirePage(page);
   return { pressed: true, key: params.key };
 }
 
@@ -1716,12 +1777,13 @@ function topFrameNavigation(tabId, deadline, timeoutMs) {
 }
 
 async function navigateAndCapture(
-  tabId,
+  page,
   action,
   operationName,
   timeoutMs = NAVIGATION_TIMEOUT_MS,
 ) {
-  await requireUnchangedTarget(tabId);
+  const { tabId } = page;
+  await requirePage(page);
   await clearRefEpoch(tabId);
   const deadline = Date.now() + timeoutMs;
   const navigation = topFrameNavigation(tabId, deadline, timeoutMs);
@@ -1735,8 +1797,8 @@ async function navigateAndCapture(
     }
     await navigation.promise;
     await waitForContentRuntimeTab(tabId, deadline);
-    await requireUnchangedTarget(tabId);
-    return await captureSnapshotForTarget(tabId, deadline);
+    await requirePage(page);
+    return await captureSnapshot(page, deadline);
   } catch (error) {
     if (error instanceof NavigationDeadlineError || Date.now() >= deadline) {
       await stopTimedOutNavigation(tabId);
@@ -1748,11 +1810,11 @@ async function navigateAndCapture(
   }
 }
 
-async function navigateTarget(params) {
+async function navigateTarget(page, params) {
   const url = requireHttpUrl(params.url);
-  const tab = await getTargetTab();
+  const tab = await chrome.tabs.get(page.tabId);
   return navigateAndCapture(
-    tab.id,
+    page,
     async () => {
       if (tab.url === url) {
         await chrome.tabs.reload(tab.id);
@@ -1767,11 +1829,10 @@ async function navigateTarget(params) {
   );
 }
 
-async function goBackTarget(params) {
-  const tab = await getTargetTab();
+async function goBackTarget(page, params) {
   return navigateAndCapture(
-    tab.id,
-    () => chrome.tabs.goBack(tab.id),
+    page,
+    () => chrome.tabs.goBack(page.tabId),
     "go back",
     params.videoFilename === undefined
       ? NAVIGATION_TIMEOUT_MS
@@ -1779,11 +1840,10 @@ async function goBackTarget(params) {
   );
 }
 
-async function goForwardTarget(params) {
-  const tab = await getTargetTab();
+async function goForwardTarget(page, params) {
   return navigateAndCapture(
-    tab.id,
-    () => chrome.tabs.goForward(tab.id),
+    page,
+    () => chrome.tabs.goForward(page.tabId),
     "go forward",
     params.videoFilename === undefined
       ? NAVIGATION_TIMEOUT_MS
@@ -1791,7 +1851,7 @@ async function goForwardTarget(params) {
   );
 }
 
-async function waitTarget(params) {
+async function waitTarget(page, params) {
   if (
     typeof params.time !== "number" ||
     !Number.isFinite(params.time) ||
@@ -1800,14 +1860,13 @@ async function waitTarget(params) {
   ) {
     throw new Error(`time must be between 0 and ${MAX_WAIT_SECONDS} seconds`);
   }
-  const tab = await getTargetTab();
-  await requireUnchangedTarget(tab.id);
-  await new Promise((resolve) => setTimeout(resolve, params.time * 1_000));
-  await requireUnchangedTarget(tab.id);
+  await requirePage(page);
+  await waitMilliseconds(params.time * 1_000);
+  await requirePage(page);
   return { waited: true, time: params.time };
 }
 
-async function waitForTarget(params) {
+async function waitForTarget(page, params) {
   if (typeof params.text !== "string" || !params.text.trim()) {
     throw new Error("text must contain non-whitespace characters");
   }
@@ -1822,9 +1881,8 @@ async function waitForTarget(params) {
   ) {
     throw new Error(`timeout must be between 0 and ${MAX_WAIT_SECONDS} seconds`);
   }
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   await sendContentMessage(tab.id, {
     type: "chrome-bridge.dom.waitForText",
@@ -1832,8 +1890,8 @@ async function waitForTarget(params) {
     waitState: params.state,
     timeoutMs: params.timeout * 1_000,
   });
-  await requireUnchangedTarget(tab.id);
-  return captureSnapshotForTarget(tab.id);
+  await requirePage(page);
+  return captureSnapshot(page);
 }
 
 function outcomeDetail(outcome) {
@@ -1843,11 +1901,11 @@ function outcomeDetail(outcome) {
     : String(outcome.reason);
 }
 
-async function downloadFileTarget(params, suppliedSession = undefined) {
+async function downloadFileTarget(page, params, suppliedSession = undefined) {
   const timeout = validateDownloadTimeout(params.timeout);
-  const tab = await getCurrentRefTarget(params);
+  const tab = await getCurrentRefTarget(page, params);
   const point = await prepareRefPoint(
-    tab,
+    page,
     "chrome-bridge.click.prepare",
     params.ref,
   );
@@ -1870,14 +1928,14 @@ async function downloadFileTarget(params, suppliedSession = undefined) {
       },
       { emulateFocus: true },
     );
-    const snapshotPromise = finishSnapshotOperation(tab.id);
+    const snapshotPromise = finishSnapshotOperation(page);
     const [downloadOutcome, snapshotOutcome] = await Promise.allSettled([
       observer.promise,
       snapshotPromise,
     ]);
     let targetError;
     try {
-      await requireUnchangedTarget(tab.id);
+      await requirePage(page);
     } catch (error) {
       targetError = error;
     }
@@ -1936,10 +1994,9 @@ async function downloadFileTarget(params, suppliedSession = undefined) {
   }
 }
 
-async function screenshotTarget() {
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+async function screenshotTarget(page) {
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   await ensureContentRuntime(tab.id);
   const captured = await runWithDebugger(
     tab.id,
@@ -1988,7 +2045,7 @@ async function screenshotTarget() {
   ) {
     throw new Error("Content runtime returned an invalid resized screenshot");
   }
-  await requireUnchangedTarget(tab.id);
+  await requirePage(page);
   return { ...resized, mimeType: "image/png" };
 }
 
@@ -2008,10 +2065,9 @@ function consoleArgumentText(argument) {
   return argument.description || JSON.stringify(argument);
 }
 
-async function consoleLogsTarget() {
-  const selectedTab = await getTargetTab();
-  const tab = await waitForContentRuntimeTab(selectedTab.id);
-  await requireUnchangedTarget(tab.id);
+async function consoleLogsTarget(page) {
+  const tab = await waitForContentRuntimeTab(page.tabId);
+  await requirePage(page);
   return runWithDebugger(
     tab.id,
     async (debuggee) => {
@@ -2049,7 +2105,7 @@ async function consoleLogsTarget() {
         }
         chrome.debugger.onEvent.removeListener(onEvent);
       }
-      await requireUnchangedTarget(tab.id);
+      await requirePage(page);
       return entries;
     },
     false,
@@ -2233,6 +2289,23 @@ async function closeForProtocolError(detail) {
   }
 }
 
+// An operation that a browser dialog may interrupt and a video may record.
+function runRecordedPageOperation(params, operation, options) {
+  return runPageOperation(
+    (page) =>
+      runDialogAware(page, (session) =>
+        runOptionallyRecorded(
+          page,
+          params,
+          (currentSession, captureFrame) =>
+            operation(page, currentSession, captureFrame),
+          session,
+        ),
+      ),
+    options,
+  );
+}
+
 async function executeCommand(type, params) {
   switch (type) {
     case "tabs.list": {
@@ -2253,18 +2326,11 @@ async function executeCommand(type, params) {
       const tab = await chrome.tabs.get(requireTabId(params.tabId));
       await chrome.tabs.remove(tab.id);
       await clearTargetTabIfClosed(tab.id);
-      if (retainedDialogOperation?.tabId === tab.id) {
-        const held = retainedDialogOperation;
-        retainedDialogOperation = undefined;
-        held.observer.cleanup();
-        await held.session.close();
-      }
-      const marker = await getRetainedDialogMarker();
-      if (marker?.tabId === tab.id) await clearRetainedDialogMarker();
+      await discardRetainedDialog(tab.id);
       return { closed: true, tabId: tab.id };
     }
     case "tabs.select": {
-      if (retainedDialogOperation || (await getRetainedDialogMarker())) {
+      if ((await sharedDialogTabId()) !== null) {
         throw new Error(
           "A browser dialog is open. Respond to it or close its target tab before selecting another target.",
         );
@@ -2273,7 +2339,7 @@ async function executeCommand(type, params) {
       return summarizeTab(tab, true);
     }
     case "tabs.activate": {
-      if (retainedDialogOperation || (await getRetainedDialogMarker())) {
+      if ((await sharedDialogTabId()) !== null) {
         throw new Error(
           "A browser dialog is open. Respond to it or close its target tab before activating another target.",
         );
@@ -2286,170 +2352,75 @@ async function executeCommand(type, params) {
       return summarizeTab(tab, true);
     }
     case "page.snapshot": {
-      if (retainedDialogOperation) {
-        if (!retainedDialogOperation.terminalError) {
-          return retainedDialogOperation.state;
-        }
-        const marker = await getRetainedDialogMarker();
-        return recoverInterruptedDialogState(
-          marker || {
-            tabId: retainedDialogOperation.tabId,
-            state: retainedDialogOperation.state,
-            status: "interrupted",
-          },
-          retainedDialogOperation,
-        );
-      }
-      const orphanedMarker = await getRetainedDialogMarker();
-      if (orphanedMarker) {
-        return recoverInterruptedDialogState(orphanedMarker);
-      }
-      return runPageOperation(async () => {
-        const selectedTab = await getTargetTab();
-        return captureSnapshotForTarget(selectedTab.id);
-      });
+      const dialogTabId = await sharedDialogTabId();
+      if (dialogTabId !== null) return retainedDialogState(dialogTabId);
+      return runPageOperation((page) => captureSnapshot(page));
     }
     case "page.click": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession) => clickTarget(params, currentSession),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page, session) =>
+        clickTarget(page, params, session),
       );
     }
     case "page.hover": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession) => hoverTarget(params, currentSession),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page, session) =>
+        hoverTarget(page, params, session),
       );
     }
     case "page.type": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession) => typeTarget(params, currentSession),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page, session) =>
+        typeTarget(page, params, session),
       );
     }
     case "page.selectOption": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            () => selectOptionTarget(params),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page) =>
+        selectOptionTarget(page, params),
       );
     }
     case "page.uploadFile": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession, captureOperationFrame) =>
-              uploadFilesTarget(params, currentSession, captureOperationFrame),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page, session, captureFrame) =>
+        uploadFilesTarget(page, params, session, captureFrame),
       );
     }
     case "page.pressKey": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession) => pressKeyTarget(params, currentSession),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page, session) =>
+        pressKeyTarget(page, params, session),
       );
     }
     case "page.navigate": {
-      return runPageOperation(
-        () =>
-          runDialogAwareTargetOperation((session) =>
-            runOptionallyRecordedTargetOperation(
-              params,
-              () => navigateTarget(params),
-              session,
-            ),
-          ),
+      return runRecordedPageOperation(params, (page) =>
+        navigateTarget(page, params),
         { ensureTarget: true },
       );
     }
     case "page.goBack": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            () => goBackTarget(params),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page) =>
+        goBackTarget(page, params),
       );
     }
     case "page.goForward": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            () => goForwardTarget(params),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page) =>
+        goForwardTarget(page, params),
       );
     }
     case "page.wait": {
-      return runPageOperation(() => runDialogAwareTargetOperation(async (session) => {
-        if (params.videoFilename === undefined) return waitTarget(params);
-        let selectedTab;
-        try {
-          selectedTab = await getTargetTab();
-          await requireUnchangedTarget(selectedTab.id);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(
-            `Recording did not start: ${detail}. The operation was not run.`,
-          );
-        }
-        return recordTargetOperation({
-          tabId: selectedTab.id,
-          filename: params.videoFilename,
-          session,
-          operation: () =>
-            runWithRecordedTargetOutcome(selectedTab.id, () =>
-              waitTarget(params),
-            ),
-        });
-      }));
+      return runRecordedPageOperation(params, (page) =>
+        waitTarget(page, params),
+      );
     }
     case "page.waitFor": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            () => waitForTarget(params),
-            session,
-          ),
-        ),
+      return runRecordedPageOperation(params, (page) =>
+        waitForTarget(page, params),
+      );
+    }
+    case "page.drag": {
+      return runRecordedPageOperation(params, (page, session, captureFrame) =>
+        dragTarget(page, params, session, captureFrame),
       );
     }
     case "page.downloadFile": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          downloadFileTarget(params, session),
+      return runPageOperation((page) =>
+        runDialogAware(page, (session) =>
+          downloadFileTarget(page, params, session),
         ),
       );
     }
@@ -2457,38 +2428,27 @@ async function executeCommand(type, params) {
       return respondToBrowserDialog(params);
     }
     case "page.screenshot": {
-      return runPageOperation(() => screenshotTarget());
+      return runPageOperation((page) => screenshotTarget(page));
     }
     case "page.getConsoleLogs": {
-      return runPageOperation(() => consoleLogsTarget());
+      return runPageOperation((page) => consoleLogsTarget(page));
     }
     case "page.recordVideo": {
-      return runPageOperation(async () => {
-        try {
-          const selectedTab = await getTargetTab();
-          await requireUnchangedTarget(selectedTab.id);
-          return await recordTargetVideo({
-            tabId: selectedTab.id,
+      try {
+        return await runPageOperation((page) =>
+          recordTargetVideo({
+            tabId: page.tabId,
             filename: params.filename,
             duration: params.duration,
-          });
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(`Recording failed: ${detail}`);
+          }),
+        );
+      } catch (error) {
+        if (error instanceof BusyError || error instanceof DialogOpenError) {
+          throw error;
         }
-      });
-    }
-    case "page.drag": {
-      return runPageOperation(() =>
-        runDialogAwareTargetOperation((session) =>
-          runOptionallyRecordedTargetOperation(
-            params,
-            (currentSession, captureOperationFrame) =>
-              dragTarget(params, currentSession, captureOperationFrame),
-            session,
-          ),
-        ),
-      );
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`Recording failed: ${detail}`);
+      }
     }
     default:
       throw new Error(`Unsupported command: ${type}`);
@@ -2532,7 +2492,7 @@ chrome.runtime.onInstalled.addListener(() => void connect());
 chrome.runtime.onStartup.addListener(() => {
   // Native dialogs cannot survive a complete browser shutdown. A local marker is
   // retained only to bridge extension reload/update, so discard it at browser start.
-  void clearRetainedDialogMarker().then(() => connect());
+  void clearAllRetainedDialogMarkers().then(() => connect());
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== RECONNECT_ALARM_NAME) return;

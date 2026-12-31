@@ -16,6 +16,7 @@
     "icons/icon-32.png",
     "icons/icon-48.png",
     "identity.js",
+    "lanes.js",
     "manifest.json",
     "media-sizing.js",
     "options.html",

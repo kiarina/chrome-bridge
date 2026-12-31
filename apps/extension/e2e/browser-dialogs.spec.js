@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 
 import {
   connectMcp,
+  dialogMarkers,
   launchProfile,
   prepareExtensionArtifact,
   reserveLoopbackPort,
@@ -444,10 +445,8 @@ test("retains across client loss and recovers safely after debugger interruption
     expect(detachedResponse.isError).toBe(true);
     expect(toolText(detachedResponse)).toContain("unavailable");
     await waitFor(
-      () => profile.worker.evaluate(async () =>
-        (await chrome.storage.local.get("retainedDialog")).retainedDialog,
-      ),
-      (marker) => marker?.status === "interrupted",
+      () => dialogMarkers(profile.worker),
+      ([marker]) => marker?.status === "interrupted",
       "interrupted dialog marker",
     );
     const interruptedSnapshot = await call("browser_snapshot", {
@@ -468,11 +467,7 @@ test("retains across client loss and recovers safely after debugger interruption
       "manual response recovery after detach",
     );
     expect(state.snapshot).toContain("Isolated fixture");
-    expect(
-      await profile.worker.evaluate(async () =>
-        (await chrome.storage.local.get("retainedDialog")).retainedDialog,
-      ),
-    ).toBeUndefined();
+    expect(await dialogMarkers(profile.worker)).toEqual([]);
 
     const orphanedDialog = successful(
       await call("browser_click", {
@@ -507,11 +502,7 @@ test("retains across client loss and recovers safely after debugger interruption
         chrome.storage.session.get("targetTabId"),
       ),
     ).toEqual({ targetTabId: tab.id });
-    expect(
-      await profile.worker.evaluate(() =>
-        chrome.storage.local.get("retainedDialog"),
-      ),
-    ).toEqual({});
+    expect(await dialogMarkers(profile.worker)).toEqual([]);
 
     successful(
       await call("browser_tab_close", {

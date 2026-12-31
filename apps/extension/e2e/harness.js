@@ -338,11 +338,16 @@ export async function prepareExtensionArtifact(serverUrl) {
   const rootDir = await mkdtemp(path.join(tmpdir(), "chrome-bridge-e2e-"));
   const artifactDir = path.join(rootDir, "extension");
   try {
-    await mkdir(artifactDir);
-    for (const relative of runtimeFiles) {
-      const destination = path.join(artifactDir, relative);
-      await mkdir(path.dirname(destination), { recursive: true });
-      await cp(path.join(runtimeSourceDir, relative), destination);
+    if (runtimeSourceDir === extensionDir) {
+      await mkdir(artifactDir);
+      for (const relative of runtimeFiles) {
+        const destination = path.join(artifactDir, relative);
+        await mkdir(path.dirname(destination), { recursive: true });
+        await cp(path.join(runtimeSourceDir, relative), destination);
+      }
+    } else {
+      // A packaged extension, maybe of another version with other files.
+      await cp(runtimeSourceDir, artifactDir, { recursive: true });
     }
     for (const [relative, source] of recordingProbeFiles) {
       await cp(source, path.join(artifactDir, relative));
@@ -375,12 +380,17 @@ export async function prepareExtensionArtifact(serverUrl) {
         "globalThis.__chromeBridgeDialogProbe = dialogProbe;",
         background,
         `globalThis.__chromeBridgeOrphanDialogSession = async () => {
-          const held = retainedDialogOperation;
+          // Extensions up to 0.6 kept one dialog for the whole browser.
+          const [held] = typeof retainedDialogs === "undefined"
+            ? [retainedDialogOperation]
+            : retainedDialogs.values();
           if (!held) throw new Error("No retained dialog operation");
-          retainedDialogOperation = undefined;
+          if (typeof retainedDialogs === "undefined") retainedDialogOperation = undefined;
+          else retainedDialogs.clear();
           held.observer.cleanup();
           await chrome.debugger.detach(held.session.debuggee);
         };`,
+        `globalThis.__chromeBridgeSweepTabsInUse = () => sweepTabsInUse();`,
         `globalThis.__chromeBridgeSimulateReloadedDialogSession = async () => {
           await chrome.storage.session.clear();
           await globalThis.__chromeBridgeOrphanDialogSession();
@@ -497,6 +507,15 @@ export async function runSdkProbe(httpUrl) {
     throw new Error(`SDK E2E probe failed (code ${code})\n${stderr.join("")}`);
   }
   return JSON.parse(stdout.join(""));
+}
+
+// The stored markers of open dialogs, whichever extension version wrote them.
+export function dialogMarkers(worker) {
+  return worker.evaluate(async () =>
+    Object.entries(await chrome.storage.local.get(null))
+      .filter(([key]) => key.startsWith("retainedDialog"))
+      .map(([, marker]) => marker),
+  );
 }
 
 export function toolCaller(client, transcript) {

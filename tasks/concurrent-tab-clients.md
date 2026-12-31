@@ -274,3 +274,5 @@ done in the embedding app's own repository.
 ## Progress
 
 - 2026-12-31: started stage 2 with the extension internals, behavior unchanged
+- 2026-12-31: extension internals done: each operation decides its page once and passes it
+  down, one queue per tab, dialogs and the operating state kept per tab
