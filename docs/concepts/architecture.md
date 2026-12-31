@@ -230,7 +230,8 @@ capture beyond the viewport, so a scrolled target stays at its current visual vi
 Chrome answers a capture with the next frame it draws, and a still page in a background tab
 or a minimized window may not draw one. While a screenshot is taken, the content runtime
 therefore keeps one almost transparent pixel changing, in a closed shadow root that it
-removes afterwards. `Page.captureScreenshot` with `fromSurface: false` is refused, and focus
+removes afterwards. Its host is out of the page's layout and style. A page that watches the
+children of `html` sees one element added and removed per screenshot. `Page.captureScreenshot` with `fromSurface: false` is refused, and focus
 emulation or a screencast did not help (Chrome 159 on Windows).
 
 Console logs have no persistent global collector. Only during a tool call, attach to the same page `targetId` and call `Runtime.enable`; receive for 100 ms the buffered `Runtime.consoleAPICalled` and `Runtime.exceptionThrown` events Chrome replays for the current document, strictly filter by source target ID, and cap at 100. This contract returns current-document entries retained by Chrome Runtime and does not guarantee independent history across calls. Screenshot and console both detach in `finally` and never auto-activate the target.

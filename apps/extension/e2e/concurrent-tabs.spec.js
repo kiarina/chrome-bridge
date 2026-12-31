@@ -260,6 +260,71 @@ test("every page tool acts in the tab it names", async () => {
   });
 });
 
+test("a screenshot does not change the page it shows", async () => {
+  await withClients(async ({ a, profile }) => {
+    const showPage = (style) =>
+      profile.worker.evaluate(
+        async ([tabId, source]) => {
+          const [{ result }] = await chrome.scripting.executeScript({
+            target: { tabId },
+            args: [source],
+            func: (css) => {
+              document.documentElement.innerHTML = `<head><style>${css}</style></head><body><p>x</p></body>`;
+              const { left, top } = document.body.getBoundingClientRect();
+              return { left, top };
+            },
+          });
+          return result;
+        },
+        [a.tabId, style],
+      );
+    const pixels = async (points) =>
+      profile.worker.evaluate(
+        async ([data, at]) => {
+          const blob = await (await fetch(`data:image/png;base64,${data}`)).blob();
+          const bitmap = await createImageBitmap(blob);
+          const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+          context.drawImage(bitmap, 0, 0);
+          const all = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+          let red = 0;
+          for (let i = 0; i < all.length; i += 4) {
+            if (all[i] > 200 && all[i + 1] < 60 && all[i + 2] < 60) red += 1;
+          }
+          return {
+            red,
+            colors: at.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data].slice(0, 3)),
+          };
+        },
+        [await a.inTab("browser_screenshot"), points],
+      );
+
+    // Rules for every element: what the capture adds must not take them.
+    await showPage(
+      "html{background:white} div{border:20px solid red!important;padding:30px;margin:10px;display:block!important}",
+    );
+    expect((await pixels([])).red).toBe(0);
+
+    // A layout that any added element would shift.
+    const { left, top } = await showPage(
+      "html{display:flex;justify-content:center;gap:80px;background:white} body{margin:0;width:200px;height:200px;background:blue}",
+    );
+    const x = Math.round(left);
+    const y = Math.round(top) + 100;
+    const { colors } = await pixels([
+      [x - 4, y],
+      [x + 4, y],
+      [x + 195, y],
+      [x + 204, y],
+    ]);
+    expect(colors).toEqual([
+      [255, 255, 255],
+      [0, 0, 255],
+      [0, 0, 255],
+      [255, 255, 255],
+    ]);
+  });
+});
+
 test("calls that name no tab keep the order they were sent in", async () => {
   await withClients(async ({ a, shared, target }) => {
     // Also in a tab that someone named before it was selected.
@@ -685,9 +750,9 @@ for (const [ids, args] of [
         // A page that loads slowly goes on loading while the caller comes back.
         await a.inTab("browser_navigate", { url: `${fixture.baseUrl}/timeout-a` });
         third = await discard(third);
-        await expect(a.inTab("browser_snapshot")).rejects.toThrow(
-          /Busy: tab \d+ is loading again/,
-        );
+        await expect(
+          a.inTab("browser_record_video", { filename: "slow.webm", duration: 0.5 }),
+        ).rejects.toThrow(/tool browser_record_video: Busy: tab \d+ is loading again/);
         expect((await a.inTab("browser_snapshot")).url).toContain("/timeout-a");
 
         // A closed tab is closed, whichever ID names it.

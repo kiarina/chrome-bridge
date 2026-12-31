@@ -1721,6 +1721,15 @@
     const host = document.createElement("div");
     host.id = HOST_ID;
     host.setAttribute("aria-hidden", "true");
+    host.style.cssText = [
+      "all:initial",
+      "position:fixed",
+      "right:0",
+      "bottom:0",
+      "width:1px",
+      "height:1px",
+      "pointer-events:none"
+    ].map((rule) => `${rule}!important`).join(";");
     const pixel = document.createElement("div");
     pixel.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;background:rgba(0,0,0,0.01);pointer-events:none;z-index:2147483647";
     host.attachShadow({ mode: "closed" }).append(pixel);

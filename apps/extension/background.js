@@ -478,8 +478,9 @@ async function reviveDiscardedTab(tabId) {
     if (!tab.discarded && tab.status === "complete") return;
     await waitMilliseconds(100);
   }
-  throw new Error(
-    `Busy: tab ${tabId} is loading again, because Chrome had discarded it to save memory. Nothing was sent; try again shortly.`,
+  throw new BusyError(
+    `tab ${tabId}`,
+    "is loading again, because Chrome had discarded it to save memory. Nothing was sent; try again shortly.",
   );
 }
 

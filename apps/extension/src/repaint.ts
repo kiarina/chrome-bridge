@@ -18,6 +18,18 @@ export function setRepaint(active: boolean): void {
   const host = document.createElement("div");
   host.id = HOST_ID;
   host.setAttribute("aria-hidden", "true");
+  // Out of the page's layout, whatever its style sheets say about every element.
+  host.style.cssText = [
+    "all:initial",
+    "position:fixed",
+    "right:0",
+    "bottom:0",
+    "width:1px",
+    "height:1px",
+    "pointer-events:none",
+  ]
+    .map((rule) => `${rule}!important`)
+    .join(";");
   // The shadow root keeps the changes from the page's own observers.
   const pixel = document.createElement("div");
   pixel.style.cssText =

@@ -8,6 +8,8 @@ const CAPTURE_INTERVAL_MS = 100;
 const OPERATION_PRE_ROLL_MS = 500;
 const OPERATION_POST_ROLL_MS = 500;
 const DOWNLOAD_TIMEOUT_MS = 3_000;
+// Without a limit a page Chrome does not draw would hold its tab and the recorder.
+const FIRST_FRAME_TIMEOUT_MS = 5_000;
 const DOWNLOAD_PREFIX = "chrome-bridge/";
 const MIN_DURATION_SECONDS = 0.5;
 const MAX_DURATION_SECONDS = 10;
@@ -299,7 +301,14 @@ async function createTargetRecorder({ tabId, filename, session: suppliedSession 
     const startupOutcome = await Promise.race([
       firstFrameReady.then(() => null),
       captureLoop,
+      wait(FIRST_FRAME_TIMEOUT_MS).then(() => ({
+        error: new Error("Chrome did not draw a first frame"),
+      })),
     ]);
+    if (startupOutcome?.error) {
+      stopRequested = true;
+      resolveStop();
+    }
     if (startupOutcome?.error) throw startupOutcome.error;
 
     let finished = false;

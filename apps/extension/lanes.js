@@ -1,10 +1,11 @@
 // A lane runs its holders one at a time, in arrival order. Waiting is bounded:
 // a caller that gives up has sent nothing, so it can safely try again.
 export class BusyError extends Error {
-  constructor(subject) {
-    super(
-      `Busy: ${subject} is in use by another operation. Nothing was sent; try again later.`,
-    );
+  constructor(
+    subject,
+    reason = "is in use by another operation. Nothing was sent; try again later.",
+  ) {
+    super(`Busy: ${subject} ${reason}`);
     this.name = "BusyError";
   }
 }
