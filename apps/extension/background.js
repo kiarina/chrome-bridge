@@ -44,6 +44,7 @@ const RETAINED_DIALOG_KEY_PREFIX = "retainedDialog:";
 // One browser-wide marker, as extensions up to 0.6 stored it.
 const LEGACY_RETAINED_DIALOG_KEY = "retainedDialog";
 const TAB_WAIT_MS = 10_000;
+const UI_SYNC_WAIT_MS = 1_000;
 const CONTENT_RUNTIME_FILE = "dist/content-runtime.js";
 const NAVIGATION_TIMEOUT_MS = 10_000;
 const RECORDED_NAVIGATION_TIMEOUT_MS = 7_000;
@@ -219,7 +220,15 @@ async function sweepTabsInUse() {
   }
 }
 
+// Shows a tab's state in it. A page that does not answer (its own alert is open)
+// gets the state when it answers again; no operation waits for that.
 async function syncAgentUiForTab(tabId) {
+  // Shown when the dialog is gone.
+  if (retainedDialogs.has(tabId)) return;
+  await Promise.race([showAgentUiState(tabId), waitMilliseconds(UI_SYNC_WAIT_MS)]);
+}
+
+async function showAgentUiState(tabId) {
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -639,6 +648,7 @@ async function closeRetainedDialogOperation(held) {
   await held.session.close();
   forgetRetainedDialog(held);
   await clearRetainedDialogMarker(held.page.tabId);
+  await syncAgentUiForTab(held.page.tabId);
 }
 
 function watchManualDialogResponse(held, entry) {
@@ -2278,7 +2288,7 @@ async function connectOnce() {
     if (socket !== connectingSocket) {
       return;
     }
-    void handleMessage(event.data);
+    void handleMessage(event.data, connectingSocket);
   });
 
   connectingSocket.addEventListener("close", async () => {
@@ -2299,7 +2309,12 @@ async function connectOnce() {
   });
 }
 
-async function handleMessage(rawMessage) {
+async function handleMessage(rawMessage, source) {
+  // The answer goes to the server that asked. Another one, connected while the
+  // command ran, does not know its ID and would close the connection.
+  const sendResponse = (response) => {
+    if (socket === source) sendRuntimeMessage(response);
+  };
   let message;
   try {
     message = JSON.parse(rawMessage);
@@ -2338,10 +2353,6 @@ async function handleMessage(rawMessage) {
       error: error instanceof Error ? error.message : String(error),
     });
   }
-}
-
-function sendResponse(response) {
-  sendRuntimeMessage(response);
 }
 
 function sendInitialMessage(message) {

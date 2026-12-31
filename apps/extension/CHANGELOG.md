@@ -21,6 +21,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - A browser dialog blocks only its own tab. Other tabs stay usable while it is open.
 
+### Fixed
+
+- When the server is restarted while an operation runs, its answer is no longer sent to the
+  new server. The new server did not know it and closed the connection, which failed the
+  operations started since.
+
 ## [0.6.0] - 2026-10-15
 
 ### Changed

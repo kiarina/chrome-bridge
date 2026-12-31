@@ -44,6 +44,11 @@ order, but another client's call may fall between two of yours: a ref then still
 own element or is refused as stale, while a key press goes to whatever has focus. A tab that
 stays in use makes the call fail as `busy` with nothing sent.
 
+A page that its own `alert` (or another dialog no operation opened) blocks does not answer
+until someone closes the dialog: operations there time out, and the tab stays in use
+meanwhile. A page opened with `window.open` can share this fate with its opener, because
+Chrome may run both in one process. Other tabs are not affected.
+
 Only one recording runs at a time per browser. The clipboard, the Downloads folder, logins,
 and Chrome's foreground are shared by all tabs.
 

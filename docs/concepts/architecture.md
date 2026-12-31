@@ -50,6 +50,9 @@ the operation fails with `Busy: ` and has sent nothing. Without the bound, an op
 could time out for its caller and still run later. The server adds the 10 seconds to the
 command timeout of named calls, and of shared calls while a named one is in flight.
 
+The extension answers a command only on the connection it came from. A server that connects
+while an older server's command still runs would not know the ID and close the connection.
+
 A connected extension older than 0.7.0 has one queue and no named tabs: the server refuses
 `tab_id` and `set_target=false`, and `browser_tab_close` stays in the shared lane.
 

@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 
 import {
   connectMcp,
+  dialogMarkers,
   launchProfile,
   prepareExtensionArtifact,
   reserveLoopbackPort,
@@ -78,7 +79,7 @@ async function withClients(run) {
       return { call, inTab, page, tabId: tab.id };
     };
     const [a, b] = await Promise.all([user("/a"), user("/b")]);
-    await run({ a, b, fixture, profile, shared, target });
+    await run({ a, b, dialogs, fixture, profile, shared, target });
     expect(await active()).toEqual(activeBefore);
     expect(
       (await shared("browser_tabs")).filter((tab) => tab.targeted).map((tab) => tab.id),
@@ -195,6 +196,144 @@ test("a browser dialog stops only its own tab", async () => {
     expect(answeredA.snapshot).toContain("Confirm result: true");
     expect(answeredA.url).toBe(a.page.url);
   });
+});
+
+test("a dialog on the shared target does not hold the other tabs", async () => {
+  await withClients(async ({ a, b, shared, target }) => {
+    const page = await shared("browser_snapshot");
+    const dialog = await shared("browser_click", {
+      element: "Open confirm",
+      ref: refFor(page, "Open confirm"),
+    });
+    expect(dialog.pageState).toBe("browser-dialog");
+    const started = Date.now();
+    const clicked = await a.inTab("browser_click", {
+      element: "Update",
+      ref: refFor(a.page, "Update"),
+    });
+    expect(clicked.snapshot).toContain("Updated A");
+    await b.inTab("browser_press_key", { key: "b" });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    await expect(shared("browser_tab_select", { tab_id: a.tabId })).rejects.toThrow(
+      /browser dialog is open/,
+    );
+    const answered = await shared("browser_dialog_respond", {
+      dialog_ref: dialog.dialog.ref,
+      action: "accept",
+    });
+    expect(answered.snapshot).toContain("Confirm result: true");
+
+    // Selecting a tab whose own dialog is open does not wait for the answer either.
+    const own = await a.inTab("browser_click", {
+      element: "Open confirm",
+      ref: refFor(a.page, "Open confirm"),
+    });
+    expect((await shared("browser_tab_select", { tab_id: a.tabId })).targeted).toBe(true);
+    expect((await shared("browser_snapshot")).dialog.ref).toBe(own.dialog.ref);
+    await shared("browser_dialog_respond", {
+      dialog_ref: own.dialog.ref,
+      action: "accept",
+    });
+    // The mark follows once the page answers again.
+    await waitFor(
+      async () => (await shared("browser_tabs")).find((tab) => tab.id === a.tabId).title,
+      (title) => title.startsWith("◉ "),
+      "target mark after the dialog",
+    );
+    await shared("browser_tab_select", { tab_id: target.id });
+  });
+});
+
+test("a dialog left behind by an extension update is recovered in its own tab", async () => {
+  await withClients(async ({ a, dialogs, profile, shared, target }) => {
+    const orphan = () =>
+      profile.worker.evaluate(() => globalThis.__chromeBridgeOrphanDialogSession());
+    const recovered = (snapshot) =>
+      waitFor(() => snapshot().catch(() => null), Boolean, "recovery after the answer");
+
+    // A named tab: the shared target neither sees the dialog nor moves to its tab.
+    const click = { element: "Open alert", ref: refFor(a.page, "Open alert") };
+    expect((await a.inTab("browser_click", click)).pageState).toBe("browser-dialog");
+    await orphan();
+    expect((await shared("browser_snapshot")).url).toBe(a.page.url);
+    await expect(a.inTab("browser_snapshot")).rejects.toThrow(/interrupted/);
+    await dialogs.at(-1).dismiss();
+    await recovered(() => a.inTab("browser_snapshot"));
+    expect(await dialogMarkers(profile.worker)).toEqual([]);
+
+    // The shared target, with the single marker that extensions up to 0.6 stored.
+    const page = await shared("browser_snapshot");
+    await shared("browser_click", {
+      element: "Open alert",
+      ref: refFor(page, "Open alert"),
+    });
+    await orphan();
+    await profile.worker.evaluate(async (tabId) => {
+      const key = `retainedDialog:${tabId}`;
+      const marker = (await chrome.storage.local.get(key))[key];
+      delete marker.named;
+      await chrome.storage.local.remove(key);
+      await chrome.storage.local.set({ retainedDialog: marker });
+      await chrome.storage.session.remove("targetTabId");
+    }, target.id);
+    await expect(shared("browser_press_key", { key: "x" })).rejects.toThrow(
+      /browser dialog is open/,
+    );
+    await expect(shared("browser_snapshot")).rejects.toThrow(/interrupted/);
+    await a.inTab("browser_snapshot");
+    await dialogs.at(-1).dismiss();
+    await recovered(() => shared("browser_snapshot"));
+    expect(await dialogMarkers(profile.worker)).toEqual([]);
+  });
+});
+
+test("a restarted server is not sent the answers of the one before", async () => {
+  const port = await reserveLoopbackPort();
+  const fixture = await startFixtureServer();
+  const artifact = await prepareExtensionArtifact(`ws://127.0.0.1:${port}/extension`);
+  let server = await startServer({ port });
+  let profile;
+  let client;
+  const connect = async () => {
+    client = await connectMcp(server.mcpUrl);
+    const call = toolCaller(client, []);
+    await waitFor(
+      async () => successful(await call("browser_instances")),
+      (items) => items.length === 1,
+      "browser connection",
+      40_000,
+    );
+    return async (name, args) => successful(await call(name, args));
+  };
+  try {
+    profile = await launchProfile({
+      artifactDir: artifact.artifactDir,
+      userDataDir: artifact.profileDir("restart"),
+      name: "restart",
+    });
+    let call = await connect();
+    const tabs = [];
+    for (let n = 0; n < 2; n += 1) {
+      const url = `${fixture.baseUrl}/a`;
+      tabs.push(await call("browser_tab_open", { url, active: false, set_target: false }));
+    }
+    const lost = call("browser_wait", { time: 9, tab_id: tabs[0].id }).catch(() => "lost");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await client.close().catch(() => {});
+    await server.close();
+    expect(await lost).toBe("lost");
+    server = await startServer({ port });
+    call = await connect();
+    // Runs while the first server's wait ends in the extension.
+    await call("browser_wait", { time: 10, tab_id: tabs[1].id });
+    expect((await call("browser_instances")).length).toBe(1);
+  } finally {
+    await client?.close().catch(() => {});
+    await profile?.close().catch(() => {});
+    await artifact.close().catch(() => {});
+    await fixture.close().catch(() => {});
+    await server.close().catch(() => {});
+  }
 });
 
 test("one tab takes one operation at a time, and gives up when it stays busy", async () => {

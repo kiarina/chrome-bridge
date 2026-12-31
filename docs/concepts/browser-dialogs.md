@@ -132,6 +132,9 @@ internal observation only if real usage establishes that between-call dialogs ma
 - A dialog belongs to its tab. It stops the actions in that tab and, when the tab is the
   shared target, changing the target; other tabs stay usable, each with its own retained
   session, marker, and dialog ref.
+- The content runtime of a tab with a dialog does not answer. Showing the agent UI state
+  therefore skips such a tab until the dialog ends, and never waits longer than a second for
+  any tab, so an operation elsewhere cannot hang on it.
 - While dialog state is current, ordinary page actions in the tab fail fast and direct the caller
   to `browser_snapshot` and `browser_dialog_respond`. Tab discovery, explicit activation,
   and close remain separate recovery operations.
