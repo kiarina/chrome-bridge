@@ -91,9 +91,12 @@ class BrowserConnection:
             self.command_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
         if tab_id is None:
-            # Only an operation that names the target's tab can be in the way, or
-            # one that still runs after its answer was given up on.
-            if self._named_tab_requests or self._timed_out:
+            # What can be in the way: an operation that names the target's tab, one
+            # that still runs after its answer was given up on, or a recording that
+            # an open dialog suspends.
+            self._forget_old_timeouts()
+            records = "videoFilename" in params or command == "page.recordVideo"
+            if self._named_tab_requests or self._timed_out or records:
                 timeout += TAB_WAIT_SECONDS
             return await self.request(command, params, timeout_seconds=timeout)
         self._named_tab_requests += 1
@@ -159,11 +162,14 @@ class BrowserConnection:
             self._pending.pop(request_id, None)
 
     def _remember_timed_out(self, request_id: str) -> None:
+        self._forget_old_timeouts()
+        self._timed_out[request_id] = time.monotonic()
+
+    def _forget_old_timeouts(self) -> None:
         now = time.monotonic()
         for stale, at in list(self._timed_out.items()):
             if now - at > LATE_ANSWER_WINDOW_SECONDS:
                 del self._timed_out[stale]
-        self._timed_out[request_id] = now
 
     def receive(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
         validate_extension_runtime_message(message)

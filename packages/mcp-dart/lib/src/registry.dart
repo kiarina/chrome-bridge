@@ -70,9 +70,13 @@ class BrowserConnection {
   }) async {
     final limit = timeout ?? _timeout;
     if (tabId == null) {
-      // Only an operation that names the target's tab can be in the way, or
-      // one that still runs after its answer was given up on.
-      final mayWait = _namedTabRequests > 0 || _timedOut.isNotEmpty;
+      // What can be in the way: an operation that names the target's tab, one
+      // that still runs after its answer was given up on, or a recording that
+      // an open dialog suspends.
+      _forgetOldTimeouts();
+      final records =
+          params.containsKey('videoFilename') || command == 'page.recordVideo';
+      final mayWait = _namedTabRequests > 0 || _timedOut.isNotEmpty || records;
       return request(
         command,
         params,
@@ -146,9 +150,13 @@ class BrowserConnection {
   }
 
   void _rememberTimedOut(String id) {
+    _forgetOldTimeouts();
+    _timedOut[id] = DateTime.now();
+  }
+
+  void _forgetOldTimeouts() {
     final now = DateTime.now();
     _timedOut.removeWhere((_, at) => now.difference(at) > lateAnswerWindow);
-    _timedOut[id] = now;
   }
 
   /// Handles a message from the extension: a reply to send back (`pong`), or

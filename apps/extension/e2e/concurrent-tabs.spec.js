@@ -147,8 +147,9 @@ test("clients work in their own tabs at the same time", async () => {
     // Navigation in one tab makes only that tab's refs stale.
     const [moved] = await Promise.all([
       a.inTab("browser_navigate", { url: `${fixture.baseUrl}/slow-a` }),
-      type({ ...b, page: b.page }, "y").catch(() => {}),
+      b.inTab("browser_press_key", { key: "n" }),
     ]);
+    expect((await b.inTab("browser_snapshot")).snapshot).toContain("Key: n");
     expect(moved.url).toContain("/slow-a");
     await b.inTab("browser_hover", {
       element: "Hover target",
@@ -292,12 +293,49 @@ test("a dialog answered twice at once is answered by the first", async () => {
       ref: refFor(b.page, "Confirm export"),
     });
     const answer = { dialog_ref: dialog.ref, action: "accept" };
-    const first = b.inTab("browser_dialog_respond", answer);
+    // One names the tab and one does not, so the server does not order them.
+    const first = a.call("browser_dialog_respond", answer);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    await expect(a.call("browser_dialog_respond", answer)).rejects.toThrow(
+    await expect(b.inTab("browser_dialog_respond", answer)).rejects.toThrow(
       /Busy: browser dialog/,
     );
+    // Nor is the answered dialog shown as if it were open.
+    await expect(b.inTab("browser_snapshot")).rejects.toThrow(/Busy: browser dialog/);
     expect((await first).download.suggestedFilename).toBe("delayed.csv");
+  });
+});
+
+test("waiting for a tab does not use up the time of the operation itself", async () => {
+  await withClients(async ({ a, shared, target }) => {
+    const first = a.call("browser_wait", { time: 8, tab_id: target.id });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // About 18 s in all, more than the 15 s a command normally gets.
+    expect(await shared("browser_wait", { time: 10 })).toBe("Waited for 10 seconds");
+    await first;
+  });
+});
+
+test("a recording that a dialog suspends holds the recorder, not the tabs", async () => {
+  await withClients(async ({ a, b }) => {
+    const { dialog } = await a.inTab("browser_click", {
+      element: "Open confirm",
+      ref: refFor(a.page, "Open confirm"),
+      video_filename: "suspended.webm",
+    });
+    await expect(
+      b.inTab("browser_record_video", { filename: "other.webm", duration: 0.5 }),
+    ).rejects.toThrow(/Busy: the video recorder/);
+    await b.inTab("browser_press_key", { key: "r" });
+    const answered = await a.inTab("browser_dialog_respond", {
+      dialog_ref: dialog.ref,
+      action: "accept",
+    });
+    expect(answered.recording.frameCount).toBeGreaterThan(5);
+    const recorded = await b.inTab("browser_record_video", {
+      filename: "other.webm",
+      duration: 0.5,
+    });
+    expect(recorded.frameCount).toBeGreaterThan(2);
   });
 });
 

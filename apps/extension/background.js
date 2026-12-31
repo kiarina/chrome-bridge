@@ -11,6 +11,7 @@ import {
 import { connectionActionPresentation } from "./connection-ui.js";
 import { serverIsReachable } from "./connection-probe.js";
 import {
+  boundCapture,
   openDebuggerSession,
   withDebuggerSession,
 } from "./debugger-session.js";
@@ -46,6 +47,7 @@ const RETAINED_DIALOG_KEY_PREFIX = "retainedDialog:";
 const LEGACY_RETAINED_DIALOG_KEY = "retainedDialog";
 const TAB_WAIT_MS = 10_000;
 const UI_SYNC_WAIT_MS = 1_000;
+const SCREENSHOT_TIMEOUT_MS = 10_000;
 const CONTENT_RUNTIME_FILE = "dist/content-runtime.js";
 const NAVIGATION_TIMEOUT_MS = 10_000;
 const RECORDED_NAVIGATION_TIMEOUT_MS = 7_000;
@@ -602,6 +604,9 @@ async function contentRuntimeResponds(tabId, timeoutMs = 500) {
 // The open dialog of a tab, or the tab's page once an interrupted dialog is gone.
 async function retainedDialogState(tabId) {
   const held = retainedDialogs.get(tabId);
+  if (held?.responding) {
+    throw new BusyError(`browser dialog ${held.state.dialog.ref}`);
+  }
   if (held && !held.terminalError) return held.state;
   const marker = (await getRetainedDialogMarker(tabId)) || {
     tabId,
@@ -2192,12 +2197,16 @@ async function screenshotTarget(page) {
         throw new Error("Chrome returned invalid viewport metrics");
       }
       const output = fitWithinMediaBounds(width, height);
-      const result = await chrome.debugger.sendCommand(
-        debuggee,
-        "Page.captureScreenshot",
-        currentViewportScreenshotParams({
-          format: "png",
-        }),
+      // Unanswered, it would keep the tab in use for good.
+      const result = await boundCapture(
+        chrome.debugger.sendCommand(
+          debuggee,
+          "Page.captureScreenshot",
+          currentViewportScreenshotParams({
+            format: "png",
+          }),
+        ),
+        SCREENSHOT_TIMEOUT_MS,
       );
       if (typeof result?.data !== "string" || !result.data) {
         throw new Error("Chrome returned an invalid PNG screenshot");

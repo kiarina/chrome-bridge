@@ -81,8 +81,8 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
   server and 10 in the extension, then it closes the tab anyway. Closing any other tab
   takes its turn with the operations on the shared target, so a client that never names a
   tab keeps the order of its calls. An open browser dialog does not delay either.
-- A dialog that is being answered refuses a second answer as busy, and the first one keeps
-  its result.
+- A dialog that is being answered refuses a second answer, and a snapshot of its tab, as
+  busy. The first answer keeps its result.
 - Chrome may give a tab a new ID, for example when it discards a background tab to save
   memory. The tab stays the same tab: its earlier IDs name it until it is closed, in every
   tool that takes a `tab_id`, and the shared target moves along. After it is closed every

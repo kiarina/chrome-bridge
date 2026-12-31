@@ -1605,7 +1605,13 @@ async def test_operations_that_may_wait_for_a_tab_get_longer_to_answer(
     named.set()
     await task
     await connection.page_request("page.wait", {"time": 0})
-    assert timeouts == [15, 25, 25, 15]
+    await connection.page_request("page.wait", {"time": 0, "videoFilename": "a.webm"})
+    # A command that was given up on may still run, but not for ever.
+    connection._remember_timed_out("id")
+    await connection.page_request("page.wait", {"time": 0})
+    connection._timed_out["id"] -= 121
+    await connection.page_request("page.wait", {"time": 0})
+    assert timeouts == [15, 25, 25, 15, 25, 25, 15]
 
 
 async def test_busy_extension_answer_is_its_own_error() -> None:

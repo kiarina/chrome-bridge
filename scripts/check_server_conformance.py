@@ -382,6 +382,12 @@ async def scenario(url: str) -> list[Any]:
         await call("browser_snapshot", {"tab_id": 5}, headers=auth)
         await call("browser_snapshot", {"tab_id": 9})
         await tool("browser_tab_open", {"set_target": False})
+        await tool(
+            "browser_dialog_respond",
+            {"dialog_ref": "s7d1", "action": "accept", "tab_id": 5},
+        )
+        await tool("browser_tab_open", {})  # may set the target: waits
+        await tool("browser_tab_activate", {"tab_id": 2})
         await tool("browser_tab_close", {"tab_id": 5})
         await tool("browser_tab_close", {"tab_id": 8})  # never named: waits
         await call(

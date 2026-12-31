@@ -54,7 +54,8 @@ named call in the same tab. The extension does: every operation enters the queue
 their own first. Waiting for a tab in the extension is bounded to 10 seconds, after which
 the operation fails with `Busy: ` and has sent nothing. Without the bound, an operation
 could time out for its caller and still run later. The server adds the 10 seconds to the
-command timeout of named calls, and of shared calls while a named one is in flight.
+command timeout of named calls, of recorded calls, and of shared calls while a named one is
+in flight or one that timed out in the last 120 seconds has not answered.
 
 The extension answers a command only on the connection it came from. A server that connects
 while an older server's command still runs would not know the ID and close the connection.

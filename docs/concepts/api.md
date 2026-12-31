@@ -53,8 +53,9 @@ in `browser_tabs`.
 
 A page that its own `alert` (or another dialog no operation opened) blocks does not answer
 until someone closes the dialog: operations there time out, and the tab stays in use
-meanwhile. A page opened with `window.open` can share this fate with its opener, because
-Chrome may run both in one process. Other tabs are not affected.
+meanwhile. Other tabs are not affected, with one exception: a page opened with `window.open` may run
+in one process with its opener. While either has a dialog open, also one that an operation
+opened, calls in the other time out. Answer the dialog first.
 
 Only one recording runs at a time per browser. The clipboard, the Downloads folder, logins,
 and Chrome's foreground are shared by all tabs.

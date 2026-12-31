@@ -305,6 +305,21 @@ Differences from the design above:
 - An operation that timed out for its caller may still finish later, as before. While it
   runs, its tab is busy
 
+### Reviewed and left as they are
+
+- After the extension reconnects, the server does not know that an operation of the
+  connection before may still use the shared target's tab. A shared call then waits up to 10
+  seconds within its normal 15, so it can time out and still run. This needs a named
+  operation in the target's tab across a reconnect. Always allowing 25 seconds would make
+  every client wait longer for a page that hangs
+- Closing the shared target keeps its place in the order of calls that name no tab, unless
+  another client names that same tab. Waiting then too would make a client that works in
+  its own tab wait for everyone else's operations
+- `◉` marks the target and the tabs in use alike. The popup tells them apart; a second
+  glyph would need explaining in the page title
+- Tabs that share a process through `window.open` stop together during a dialog. Chrome
+  decides this, and the extension cannot see it in advance
+
 ### Left for stage 3
 
 - Raise the server and SDK to 0.7.0 with the SDK's `chrome-bridge-mcp` bound, then
