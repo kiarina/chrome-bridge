@@ -18,9 +18,9 @@ Provide a local MCP server that lets LLM agents operate every tab by explicit ta
 
 ### Page operations (implemented)
 
-Page operations run against the single target tab retained by the extension. Change the target with chrome-bridge's `browser_tab_select(tab_id)` tool. This tool does not change Chrome UI's active tab or window focus. The existing `browser_tab_activate(tab_id)` changes the target and explicitly brings it to the foreground only when the user needs to see the page. As an initial-state convenience, the first `browser_tab_open` targets its new tab, and `browser_navigate` creates an inactive target tab when none exists.
+A page operation runs on the tab its optional `tab_id` names, or without one on the single target tab retained by the extension, which every client shares. Change the target with chrome-bridge's `browser_tab_select(tab_id)` tool. This tool does not change Chrome UI's active tab or window focus. The existing `browser_tab_activate(tab_id)` changes the target and explicitly brings it to the foreground only when the user needs to see the page. As an initial-state convenience, the first `browser_tab_open` targets its new tab, and `browser_navigate` creates an inactive target tab when none exists.
 
-The following 13 page-operation tools operate on the persistent target; they do not accept a per-tool `tab_id`.
+Every page-operation tool below, `browser_dialog_respond` and `browser_record_video` included, accepts an optional `tab_id` (left out of the tables). See "Named tabs and concurrency".
 
 | Tool | Main arguments | Result |
 | --- | --- | --- |
@@ -52,6 +52,37 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
 | `browser_upload_file` | `element`, `ref`, `paths`, optional `video_filename` | Snapshot, or operation/recording wrapper |
 | `browser_download_file` | `element`, `ref`, `timeout` | Sanitized completed-download metadata and snapshot |
 
+### Named tabs and concurrency (implemented)
+
+- With `tab_id`, a page operation acts on that tab. It neither reads nor changes the
+  shared target. An unknown or closed tab is an error, never a fallback to the target, and
+  `browser_navigate` with `tab_id` never creates a tab.
+- Without `tab_id`, nothing depends on named tabs: the operation acts on the shared target,
+  in arrival order with the other such operations.
+- `browser_tab_open` and `browser_tab_activate` accept `set_target` (default `true`).
+  `false` leaves the shared target as it is.
+- Operations in different tabs run at the same time. Operations in one tab run one at a
+  time in arrival order, whether they name it or it is the shared target. An operation is
+  never interleaved with another in its tab, but one may run between two of a client's
+  calls.
+- An operation that waits for its tab too long fails as busy with nothing sent: after the
+  server's operation wait (30 seconds by default) behind another named call, or after 10
+  seconds in the extension. The server allows those 10 seconds on top of the command
+  timeout whenever an operation may have to wait there.
+- One recording runs at a time per browser. A second one waits within the same 10 seconds;
+  the other tabs stay usable.
+- An exclusive session holds the shared target only. It stops operations without `tab_id`
+  and `browser_tab_select`, not named ones, `browser_instances`, `browser_tabs`,
+  `browser_tab_open` with `set_target=false`, or `browser_tab_close`. Named calls inside
+  the session also wait only for their tab.
+- `browser_tab_close` waits for the operation running in its tab for up to 10 seconds, then
+  closes it anyway. An open browser dialog does not delay it.
+- A browser dialog blocks only its own tab. The target cannot be changed while the target
+  itself has one.
+- `tab_id` and `set_target=false` require extension 0.7.0. With an older one the server
+  refuses the call before sending anything. Servers before 0.7 ignore unknown arguments, so
+  a client that adds `tab_id` in code must first find it in the tool's input schema.
+
 ### Out of scope for v0.1
 
 - Use from a remote network
@@ -80,10 +111,11 @@ Use protocol v2 for the identity hello. A new server accepts v1 in one legacy sl
 
 MCP sessions are stateless. Extension connections and pending commands are process-local state.
 
-Python applications may use Direct API v1 instead of MCP. All MCP tool calls and Direct
-API calls pass through one process-wide FIFO operation coordinator. A Direct API client
-may acquire an exclusive lease across multiple calls; while held, no other transport may
-change browser target or snapshot state. Session tokens are process-local and leases are
+Python applications may use Direct API v1 instead of MCP. MCP tool calls and Direct
+API calls on the shared target pass through one process-wide FIFO operation coordinator;
+calls that name a tab wait only for that tab. A Direct API client may acquire an exclusive
+lease on the shared target across multiple calls; while held, no other transport may
+change it or operate on it without naming its tab. Session tokens are process-local and leases are
 released explicitly, after two idle minutes without heartbeat, or after the ten-minute
 maximum lifetime. An operation already in flight is never interrupted by lease expiry.
 
@@ -136,10 +168,10 @@ Protocol v2 adds required `browserId` and `browserLabel` fields to hello. Becaus
 ### implemented commands
 
 - `tabs.list {}`
-- `tabs.open {url: string, active: boolean}`
+- `tabs.open {url: string, active: boolean, setTarget?: boolean}`
 - `tabs.close {tabId: integer}`
 - `tabs.select {tabId: integer}`: changes only the target tab and does not foreground Chrome UI.
-- `tabs.activate {tabId: integer}`
+- `tabs.activate {tabId: integer, setTarget?: boolean}`
 - `page.snapshot {}`
 - `page.dialogRespond {dialogRef: string, action: "accept" | "dismiss", promptText?: string}`
 - `page.click {element: string, ref: string, videoFilename?: string}`
@@ -159,11 +191,14 @@ Protocol v2 adds required `browserId` and `browserLabel` fields to hello. Becaus
 - `page.drag {startElement: string, startRef: string, endElement: string, endRef: string, videoFilename?: string}`
 - `page.uploadFile {element: string, ref: string, paths: string[], videoFilename?: string}`
 
+Every `page.*` command also accepts `tabId?: integer` (extension 0.7.0). An error message
+that begins with `Busy: ` means the extension sent nothing to the page.
+
 Tab result fields are `id`, `windowId`, `index`, `active`, `targeted`, `pinned`, `incognito`, `title`, and `url`.
 
-Each tab result from `tabs.list` includes the additive field `targeted: boolean`. When no target exists, `tabs.open` makes its newly created tab the target; otherwise it preserves the existing target regardless of `active`. `tabs.activate` changes the target, then foregrounds the tab and window. If the target tab closes, do not select an existing replacement automatically. A later `tabs.open` may target its new tab, and `page.navigate` creates a new inactive `about:blank` target before navigating. Other page commands return a clear target-unavailable error. Preserve the target tab ID after navigation, but invalidate the preceding snapshot. If the content runtime is unavailable, such as after navigation to a restricted page, do not change the target; return a content-unavailable error.
+Each tab result from `tabs.list` includes the additive field `targeted: boolean`. When no target exists, `tabs.open` makes its newly created tab the target; otherwise, and with `setTarget: false`, it preserves the existing target regardless of `active`. `tabs.activate` changes the target, then foregrounds the tab and window. If the target tab closes, do not select an existing replacement automatically. A later `tabs.open` may target its new tab, and `page.navigate` creates a new inactive `about:blank` target before navigating. Other page commands return a clear target-unavailable error. Preserve the target tab ID after navigation, but invalidate the preceding snapshot. If the content runtime is unavailable, such as after navigation to a restricted page, do not change the target; return a content-unavailable error.
 
-New commands and result fields are backward-compatible protocol v1 extensions and do not change the meaning of existing commands.
+New commands, optional parameters, and result fields are backward-compatible protocol v1 extensions and do not change the meaning of existing commands. The server sends a new command or parameter only to an extension version that knows it.
 
 `page.screenshot` captures the target's CSS visual viewport as PNG and uses the shared
 media sizing helper: landscape or square output fits within 1920×1080 and portrait output
@@ -203,17 +238,17 @@ viewport without moving `scrollY` or substituting document-top content.
   invalid configuration and protocol failures.
 - Send a heartbeat every 20 seconds to keep the service worker alive (Chrome 116+).
 - Display a virtual cursor at the operation location during page operations.
-- Indicate the target tab with a leading `◉ ` in the title and switch to `● ` only while a page command runs. Track dynamic title changes and restore the latest page title when the target is cleared. Do not inject a target/operating badge into the page; the popup remains the detailed Target/Operating display and the page viewport stays unobstructed.
+- Indicate the target tab, and a tab named by an operation in the last 5 minutes, with a leading `◉ ` in the title and switch to `● ` only while a page command runs in the tab. Track dynamic title changes and restore the latest page title when the target is cleared. Do not inject a target/operating badge into the page; the popup remains the detailed Target/Operating display and the page viewport stays unobstructed.
 - Isolate the virtual cursor from page styles with Shadow DOM. Do not render it inside restricted pages.
 - The virtual cursor is an arrow whose tip matches the operation coordinates. Synchronize distance-dependent 100–320 ms movement, a click ripple, and drag pressed state with trusted input. Skip animation waits under reduced motion. Keep the cursor at its last position until the target is cleared.
 - Screenshots include the virtual cursor and contain no injected target/operating badge.
-- The popup displays the target tab separately from Chrome UI's active tab.
+- The popup displays the target tab separately from Chrome UI's active tab, and lists the other tabs in use.
 - Manual user tab switching does not change the target.
 - Page commands use the same routing whether the target tab is foreground or background and never foreground it automatically.
 - The external snapshot/ref format uses YAML and `s<number>e<number>`.
 - Snapshot generations are issued extension-wide and never reused across tab changes, navigation, or snapshot updates.
 - A ref is `s<epoch>e<id>`. The epoch is per tab: the generation of the first snapshot of the tab's document, which a top-frame navigation commit or a browser-native dialog on that tab ends. Target selection does not end it, so a tab's refs are current again when it is selected again. Within it, an `Element` keeps its id in every snapshot.
-- A ref points to its `Element` while it stays connected and keeps the role and accessible name it had when the id was given; otherwise, for another epoch, and while its tab is not the target, it is rejected as stale before any input.
+- A ref points to its `Element` while it stays connected and keeps the role and accessible name it had when the id was given; otherwise, for another epoch, and in an operation on another tab, it is rejected as stale before any input.
 - Input to a ref is sent only at a point that hits that `Element` (or an element inside it) right before sending; scrolling it into view is instant.
 
 ## 7. Acceptance criteria
@@ -268,11 +303,20 @@ viewport without moving `scrollY` or substituting document-top content.
 - Independently built extension ZIP, wheel, and sdist artifacts from the same checkout are byte-identical, and SHA-256 checksums are distributed.
 - Publish only from the selected public repository under the owner's release authority. The tag workflow must validate the release artifacts before uploading them to GitHub Releases or PyPI.
 
+### Named-tab milestone
+
+- Two clients work in two tabs at the same time: a wait in one does not delay the other or
+  the shared target, and text, keys, screenshots, navigation, dialogs, and stale refs stay
+  in their own tab. The shared target and Chrome UI's active tab never change.
+- Operations in one tab never overlap, and a caller that gives up has sent nothing.
+- Clients that never pass `tab_id` pass every earlier criterion unchanged, also while an
+  older extension is connected.
+
 ### Page-operation milestone
 
 - Snapshot/click/type/navigation/screenshot succeed when the target tab is in the background.
 - Manual user tab switching does not alter target routing.
-- Page-operation tools never operate on a tab other than the target.
+- Page-operation tools never operate on a tab other than the one named, or the target.
 - Refs from other tabs, from before navigation, or of Elements that left the page or changed are rejected as stale; refs of the same document survive new snapshots and target switches.
 - Click/hover/type/select return URL, title, and ARIA snapshot afterward.
 - The virtual cursor is visible during click, hover, and drag.
@@ -341,7 +385,8 @@ ownership, capture pipeline, dimensions, result/error contract, and rollout reco
 
 - Direct API v1 exposes metadata, tool schemas, exclusive session acquire/heartbeat/release,
   and structured tool calls on loopback only.
-- A session-less Direct call and every MCP tool call acquire one FIFO operation lease.
+- A session-less Direct call and an MCP tool call on the shared target acquire one FIFO
+  operation lease; one that names a tab waits only for that tab.
   MCP and session-less calls wait at most 30 seconds; an explicit Direct session retains
   the lease across calls and is renewed by SDK heartbeat every 30 seconds.
 - Direct results remain transport-neutral: screenshots retain base64 plus dimensions,

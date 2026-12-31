@@ -72,7 +72,7 @@ This feature comparison is based on public documentation available as of 2026-07
 | --- | --- | --- | --- |
 | Existing Chrome login state | Uses it | Uses it | Uses it |
 | MCP transport | Streamable HTTP | stdio | Streamable HTTP and stdio |
-| Operation target | Lists all windows/tabs and selects a persistent target | The current single tab connected through the extension popup | Tab-ID addressing and cross-tab operations |
+| Operation target | Lists all windows/tabs and selects a persistent target, or names a tab per call | The current single tab connected through the extension popup | Tab-ID addressing and cross-tab operations |
 | Background-tab operation | Target selection does not foreground; only explicit activation does | Operates the connected tab | `background` option on some tools (best effort) |
 | Simultaneous routing to multiple Chrome profiles | Stable ID per installation | Not mentioned in public setup documentation | Not mentioned in public README |
 | Element discovery and operation | Accessibility YAML and document-scoped strict refs | Accessibility snapshot and element specification | Accessibility-like tree, refs, selectors, and coordinates |
@@ -104,8 +104,8 @@ packages/
 The MCP client connects to `http://127.0.0.1:8765/mcp`. The Chrome extension makes an outbound connection to `ws://127.0.0.1:8765/extension` and returns results from Chrome API operations.
 
 Python applications can instead use `chrome-bridge-sdk` without an MCP client. Its
-exclusive session is enforced by the shared server across processes, so target and
-snapshot refs cannot be changed by another SDK workflow while the session is active.
+exclusive session is enforced by the shared server across processes, so another SDK
+workflow cannot change the shared target while the session is active.
 
 ```python
 from chrome_bridge_sdk import ChromeBridge
@@ -117,6 +117,10 @@ async with chrome.session() as session:
     await session.browser_tab_select(tab_id=tabs[0].id)
     snapshot = await session.browser_snapshot()
 ```
+
+Several clients can work in one browser at the same time, each in its own tab: open one with
+`set_target=false` and pass its ID as `tab_id` to the page tools. See
+[Named tabs](docs/concepts/api.md#named-tabs).
 
 Dart apps can embed the server instead ([packages/mcp-dart](packages/mcp-dart/README.md)):
 the same contract in the app's own process, with no Python to install. MCP clients and

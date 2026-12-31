@@ -218,12 +218,12 @@ Single-purpose text for the Privacy tab:
 | Permission | Required use |
 | --- | --- |
 | `alarms` | Wake the Manifest V3 service worker for bounded, backoff-based reachability checks while the optional local server is stopped; no browsing data is collected by the alarm. |
-| `debugger` | Attach temporarily to the selected page target for trusted mouse/keyboard input, screenshots, current-document console messages, file-chooser assignment, exact-target download completion events, and explicitly requested target recording frames; detach after each operation. |
+| `debugger` | Attach temporarily to the page a command is for (the selected target, or the tab the command names) for trusted mouse/keyboard input, screenshots, current-document console messages, file-chooser assignment, exact-target download completion events, and explicitly requested target recording frames; detach after each operation. |
 | `downloads` | Save only an explicitly requested silent WebM recording below `Downloads/chrome-bridge/`, use uniquified names rather than overwrite, and remove only an interrupted partial download created by that command. |
 | `offscreen` | Host the extension-packaged canvas and MediaRecorder needed to encode requested target-tab frames; the document is closed after each bounded recording. |
 | `scripting` | Inject the packaged content runtime into an already-open supported page when the manifest content script is not yet present. No remote code is downloaded or executed. |
-| `storage` | Persist the random browser ID, user label, endpoint, connection status, target state, and snapshot generation state. |
-| `tabs` | List, open, close, select, activate, and navigate tabs while keeping the agent target separate from the foreground tab. |
+| `storage` | Persist the random browser ID, user label, endpoint, connection status, target state, tabs in use, and snapshot generation state. |
+| `tabs` | List, open, close, select, activate, and navigate tabs while keeping the tabs agents work in separate from the foreground tab. |
 | `webNavigation` | Detect top-frame navigation and history changes so operations wait correctly and stale element references are invalidated. |
 | `http://*/*`, `https://*/*` | Run the packaged content runtime on the HTTP(S) page explicitly targeted by the user or MCP client. Chrome internal, file, data, and JavaScript URLs remain unsupported. |
 

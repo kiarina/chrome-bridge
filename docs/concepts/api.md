@@ -19,7 +19,7 @@ The MCP tool schema uses snake-case `browser_id` for the argument, while result 
 
 ### Target tab
 
-Page-operation tools do not accept `tab_id` directly. They operate on the single target tab retained for each browser.
+Page-operation tools without a `tab_id` operate on the single target tab retained for each browser. All clients share it.
 
 1. Open a tab with `browser_tab_open`, which targets the new tab when no target exists; or obtain an existing tab ID with `browser_tabs`.
 2. When using an existing tab or changing targets, select it with `browser_tab_select`.
@@ -28,6 +28,27 @@ Page-operation tools do not accept `tab_id` directly. They operate on the single
 `browser_tab_select` does not change Chrome UI's active tab or window focus. Use `browser_tab_activate` only when the user needs to see the target. `browser_tab_open` changes the target only when none exists; opening further tabs preserves the current target regardless of `active`.
 
 Closing the target tab clears the target. Switching the active tab in Chrome UI does not change it. The target belongs to the extension connection, not an MCP session, so clients operating the same browser share it.
+
+### Named tabs
+
+Every page-operation tool also accepts `tab_id: integer | null` (extension 0.7.0 or
+newer). The call then acts on that tab, never on the shared target, and does not change it.
+Use it when several clients, or several agents in one client, work in one browser.
+
+1. Open your own tab with `browser_tab_open(set_target=false)`, or take one from
+   `browser_tabs`.
+2. Pass its `id` as `tab_id` to every page tool, dialog answers included.
+
+Calls in different tabs run at the same time. Calls in one tab run one at a time in arrival
+order, but another client's call may fall between two of yours: a ref then still acts on its
+own element or is refused as stale, while a key press goes to whatever has focus. A tab that
+stays in use makes the call fail as `busy` with nothing sent.
+
+Only one recording runs at a time per browser. The clipboard, the Downloads folder, logins,
+and Chrome's foreground are shared by all tabs.
+
+A server older than 0.7 silently ignores `tab_id` and acts on the shared target. Code that
+adds the argument must first check that the tool's input schema has it.
 
 ### PageState, snapshots, dialogs, and strict refs
 
@@ -73,11 +94,11 @@ A snapshot result has the following form:
 
 `snapshot` is a YAML accessibility tree. Operable elements have refs in the form `s<epoch>e<element-id>`. For element operations, pass the human-readable description shown in the snapshot as `element` and its ref as `ref`. Only the ref identifies the element; `element` is never used as a selector or fallback search.
 
-A ref is scoped to its source browser, tab, and document, and lasts as long as its element. An element keeps its ref in every snapshot of the same document, so refs from one snapshot remain usable after other element operations, waits, and key presses, and several operations can use refs from one snapshot. Each tab keeps its refs while another tab is the target: after selecting tab B and then tab A again, A's refs work with no new snapshot, as long as A's document did not change. A ref is used only while its tab is the target. `<epoch>` is the generation of the first snapshot of the tab's document; it is not the snapshot's own `generation`.
+A ref is scoped to its source browser, tab, and document, and lasts as long as its element. An element keeps its ref in every snapshot of the same document, so refs from one snapshot remain usable after other element operations, waits, and key presses, and several operations can use refs from one snapshot. Each tab keeps its refs while another tab is the target: after selecting tab B and then tab A again, A's refs work with no new snapshot, as long as A's document did not change. A ref is used only in an operation on its own tab: the target, or the tab named by `tab_id`. `<epoch>` is the generation of the first snapshot of the tab's document; it is not the snapshot's own `generation`.
 
 A ref is rejected as stale, and nothing is sent, when:
 
-- it belongs to a tab that is not the target, its tab was closed, or its tab's top frame navigated, also while another tab was the target (including back/forward, even from the back/forward cache);
+- it belongs to another tab than the one the operation acts on, its tab was closed, or its tab's top frame navigated, also while another tab was the target (including back/forward, even from the back/forward cache);
 - a browser-native dialog opened on its tab;
 - its element is no longer on the page;
 - its element's role or accessible name changed since the ref was given (a framework reusing the node for other content). The next snapshot gives the element a new ref.
@@ -151,19 +172,20 @@ Lists every tab in every window of the specified browser.
 
 ### `browser_tab_open`
 
-Opens a new tab. If no target exists, the new tab becomes the target. Otherwise the existing target is preserved.
+Opens a new tab. If no target exists, the new tab becomes the target, unless `set_target` is `false`. Otherwise the existing target is preserved.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `url` | string | no | `about:blank` | `http://`, `https://`, or `about:blank` |
 | `active` | boolean | no | `true` | Whether to make the new tab active in Chrome UI |
+| `set_target` | boolean | no | `true` | Whether the new tab may become the shared target |
 | `browser_id` | string | no | — | Browser to route to |
 
 **Returns:** The created `Tab`.
 
 ### `browser_tab_close`
 
-Closes a tab by an ID obtained from `browser_tabs`. If it is the target, the target is also cleared.
+Closes a tab by an ID obtained from `browser_tabs`. If it is the target, the target is also cleared. An operation running in the tab gets up to 10 seconds to finish first.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -193,18 +215,19 @@ Selects the page-operation target without changing Chrome UI's active tab or win
 
 ### `browser_tab_activate`
 
-Selects the page-operation target, makes the tab active, and brings its window to the foreground.
+Makes the tab active and brings its window to the foreground. Also selects it as the page-operation target, unless `set_target` is `false`.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `tab_id` | integer | yes | Tab ID obtained from `browser_tabs` |
+| `set_target` | boolean | no | Whether to select the tab as the shared target; default `true` |
 | `browser_id` | string | no | Browser to route to |
 
-**Returns:** The selected `Tab`, with `active: true` and `targeted: true`.
+**Returns:** The `Tab`, with `active: true`; `targeted` is `true` when it is the target.
 
 ## Snapshot and element tools
 
-Before using the following tools other than `browser_navigate`, select an HTTP(S) target with `browser_tab_select` or `browser_tab_activate`. `browser_navigate` creates an inactive target tab when needed. Element operations return a new `Snapshot`; refs stay current as described in Refs above.
+All tools in this section and the next two accept the optional `tab_id` of "Named tabs"; it is left out of their tables. Before using the following tools without `tab_id`, other than `browser_navigate`, select an HTTP(S) target with `browser_tab_select` or `browser_tab_activate`. `browser_navigate` creates an inactive target tab when needed. Element operations return a new `Snapshot`; refs stay current as described in Refs above.
 
 ### `browser_snapshot`
 
@@ -553,7 +576,8 @@ below. Any other exception is an internal error: the client sees only
 | upload failure | Invalid path, no chooser, or multiple files for a single input | Correct the paths/ref; interception is cleaned up after failure |
 | wait-for timeout | Accessible text did not reach the requested state within 0–10 seconds | Inspect a current snapshot before retrying or changing the condition |
 | download outcome unknown | A post-click download timed out, was canceled, became ambiguous, or lost its target/snapshot | Inspect the current page and Downloads; never retry automatically |
-| busy | A Direct API exclusive session holds Chrome Bridge past the wait timeout | Retry after the session is released |
+| busy | A Direct API exclusive session holds the shared target past the wait timeout, or another operation keeps the tab or the video recorder in use | Nothing was sent; retry later, or work in your own tab with `tab_id` |
+| unknown tab | `tab_id` names a closed or unknown tab | Take a current ID from `browser_tabs` |
 | extension too old | The connected extension predates the tool's required version | Update the extension |
 | timeout/disconnect | Command did not finish within the default 15 seconds (or the download-specific deadline), or disconnected during processing | Check connectivity and obtain current state before deciding whether to retry |
 | recorded outcome unknown | Target changed or closed after a recorded operation entered | Inspect current page state and the reported diagnostic recording before deciding whether to retry |
@@ -578,6 +602,15 @@ browser_instances()
 browser_tabs(browser_id="b9d746c1-e245-4f2d-9e5d-65fddf63c587")
 browser_tab_select(tab_id=123, browser_id="b9d746c1-e245-4f2d-9e5d-65fddf63c587")
 browser_snapshot(browser_id="b9d746c1-e245-4f2d-9e5d-65fddf63c587")
+```
+
+### Several clients in one browser
+
+```text
+tab = browser_tab_open(url="https://example.test/", active=false, set_target=false)
+browser_snapshot(tab_id=tab.id)
+browser_click(tab_id=tab.id, element="Save button", ref="s12e7")
+browser_press_key(tab_id=tab.id, key="Enter")
 ```
 
 ### Upload with asynchronous processing
@@ -621,8 +654,9 @@ its existing wire names.
 The SDK exposes `session.call(method, arguments)` for raw JSON results and
 `session.tool_definitions()` for framework-neutral LLM integration. It has no public open,
 close, restart, or finish method. A session reuses a compatible server or lazily starts a
-shared managed server, then holds the process-wide browser-operation lease until the
-context exits. An optional sync or async `status_callback` receives `SessionStatus`
+shared managed server, then holds the process-wide lease on the shared target until the
+context exits. Page methods accept `tab_id` as their last argument; such calls wait only
+for their tab, also when another client holds the lease. An optional sync or async `status_callback` receives `SessionStatus`
 transitions for server, extension, and FIFO lease waits. Callback failures are logged and
 do not interrupt browser work.
 
@@ -639,7 +673,7 @@ Direct API endpoints are `GET /api/v1/meta`, `GET /api/v1/tools`,
 `POST /api/v1/sessions`, session heartbeat/release endpoints, and
 `POST /api/v1/call`. Explicit calls send both `Authorization: Bearer <token>` and
 `X-Chrome-Bridge-Session: <id>`. A call without both headers is an independently queued
-single operation.
+single operation. A call that names a tab needs no session and does not wait for one.
 
 Success uses `{ "ok": true, "result": ... }`. Errors use
 `{ "ok": false, "error": { "code", "message", "retryable",

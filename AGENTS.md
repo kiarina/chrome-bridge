@@ -153,6 +153,8 @@ docs 参照ガイドと同じく、ファイルの追加・削除のたびにこ
 
 - [1 つの Chrome の別々のタブを、複数のクライアントが同時に使えるようにする](tasks/concurrent-tab-clients.md)
   — ページの操作に任意の `tab_id`。形はオーナーが了承（2026-12-31）。拡張機能と両方のサーバーを実装中
+- [重い負荷の下で、裏のタブの操作が止まる原因を調べる](tasks/background-tab-stalls.md)
+  — 公開版 0.6.0 でも出る。Playwright の E2E では出ない（2026-12-31）
 - [隔離した Chromium の E2E の揺らぎを減らす](tasks/e2e-flakes.md)
   — 録画付きの移動の失敗（前から）と、ビルド直後の click の時間切れ（2026-10-15）
 - [操作の後に返すページを、変わったところだけにするか決める](tasks/post-action-result-size.md)

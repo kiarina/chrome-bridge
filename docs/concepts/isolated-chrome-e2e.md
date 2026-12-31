@@ -157,6 +157,15 @@ automatic protocol v2 connection without Reload.
     are removed.
 13. Context teardown returns health to zero connected browsers and removes temp upload and download files with the artifact root.
 
+`concurrent-tabs.spec.js` runs two clients in named tabs beside a third on the shared
+target: overlapping work, a dialog in one tab, one busy tab, queued recordings, closing a
+tab, and the in-use marks. Playwright emulates focus in every page it attaches to and
+disables Chrome's background throttling, so these specs do not show how background tabs
+behave without it (`tasks/background-tab-stalls.md`).
+
+`CHROME_BRIDGE_E2E_EXTENSION_DIR` tests an unpacked packaged extension of any version, and
+`CHROME_BRIDGE_E2E_PYTHON` an installed server, for checks across versions.
+
 The test uses the MCP SDK's Streamable HTTP client rather than hand-written JSON-RPC so transport initialization and
 content/structured result decoding are part of the vertical path. Unit tests remain responsible for timeout races,
 malformed protocol frames, unknown response IDs, and exhaustive result validation.

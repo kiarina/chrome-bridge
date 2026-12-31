@@ -26,21 +26,32 @@ configuration and protocol rejection remain `error` states.
 
 ## Shared operation coordination
 
-MCP and Direct API adapters invoke the same transport-neutral browser controller through
-one process-wide FIFO coordinator. Ordinary MCP and Direct calls hold the coordinator
-for one operation. A Direct API session holds it across multiple calls, including time
-spent by an LLM deciding which snapshot ref to use. This is intentionally global rather
-than browser- or tab-scoped because target selection and snapshot generations are shared
-extension state.
+MCP and Direct API adapters invoke the same transport-neutral browser controller. The
+coordinator decides which calls may overlap:
 
-The explicit lease uses a random session token, 30-second SDK heartbeat, two-minute idle
-TTL, and ten-minute maximum lifetime. Expiry marks an in-flight call for release after it
-completes and never interrupts Chrome input. MCP and session-less calls wait in FIFO order
-for at most 30 seconds before returning busy.
+| Lane | Calls | Waits for |
+| --- | --- | --- |
+| Shared | Page tools without `tab_id`, `browser_tab_select`, and `browser_tab_open` / `browser_tab_activate` that may set the target | One process-wide FIFO, and an exclusive session |
+| Tab | Page tools with `tab_id`, `browser_tab_close`, `browser_tab_activate(set_target=false)` | Earlier calls in that tab of that browser |
+| None | `browser_instances`, `browser_tabs`, `browser_tab_open(set_target=false)` | Nothing |
 
-`chrome-bridge-mcp --managed` is an autonomous shared process. SDK instances race safely
-to start it, attach to the winner, and do not retain ownership. It exits after five idle
-minutes only when no lease, operation, or waiter exists. The normal CLI remains persistent.
+The shared lane is global because the target is shared extension state: ordinary calls hold
+it for one operation, and a Direct API session holds it across calls, including time spent
+by an LLM deciding which snapshot ref to use. A named tab needs no such protection, so its
+calls run beside the shared lane and beside a session. The choice between a target per
+client and a `tab_id` per call fell on the latter because MCP is served statelessly: there
+is no client identity to hang a target on, and one embedding app may serve several agents.
+
+The server does not know which tab is the target, so it cannot order a shared call and a
+named call in the same tab. The extension does: every operation enters the queue of its tab
+(`lanes.js`) after its page is decided, and operations on the shared target pass a queue of
+their own first. Waiting for a tab in the extension is bounded to 10 seconds, after which
+the operation fails with `Busy: ` and has sent nothing. Without the bound, an operation
+could time out for its caller and still run later. The server adds the 10 seconds to the
+command timeout of named calls, and of shared calls while a named one is in flight.
+
+A connected extension older than 0.7.0 has one queue and no named tabs: the server refuses
+`tab_id` and `set_target=false`, and `browser_tab_close` stays in the shared lane.
 
 ## Server modules
 
@@ -95,7 +106,7 @@ The exception is a late answer: when a command times out, the server remembers i
 
 ## Target tab ownership
 
-Chrome's `Tab.active` (the tab visible to the user) and the target tab to which the extension sends page commands are separate state. Page-operation tools do not accept `tab_id`; they route to the single `targetTabId` retained by the extension.
+Chrome's `Tab.active` (the tab visible to the user) and the target tab to which the extension sends page commands are separate state. A page operation without a `tabId` routes to the single `targetTabId` retained by the extension; one with a `tabId` acts on that tab and leaves the target alone.
 
 - `browser_tab_select(tab_id)` / `tabs.select` changes only the target and does not call `chrome.tabs.update(..., {active: true})` or `chrome.windows.update(..., {focused: true})`.
 - `browser_tab_activate(tab_id)` / `tabs.activate` changes the target, then explicitly foregrounds the tab and window.
@@ -105,11 +116,13 @@ Chrome's `Tab.active` (the tab visible to the user) and the target tab to which 
 - Closing the target tab clears the target and never selects an existing replacement automatically.
 - The target is shared state owned by the extension connection, not session state per MCP client.
 
+An operation decides its page once, when it starts: the named tab, or the target at that moment. Everything after works on that page. An operation on the target fails when the target changes under it; one on a named tab fails only when that tab is closed.
+
 To survive service-worker suspend/resume, save `targetTabId`, the extension-wide generation counter, and each tab's current ref epoch in `chrome.storage.session` (one key per tab, `refEpoch:<tabId>`, so clearing one tab never races with storing another). Generation issuance is serialized in the service worker. State need not survive a browser restart; if the stored tab does not exist, clear it at startup. Each `browser_tabs` result returns `targeted` separately from Chrome's `active`.
 
 Clear a tab's ref epoch when a browser-native dialog opens on it, before a navigation operation on it, when `chrome.webNavigation.onCommitted` reports top-frame navigation on it (whether or not it is the target), and when it closes. Target selection keeps every tab's epoch and content ref state, so a tab selected again accepts its refs with no new snapshot. A snapshot taken with no epoch for the target first clears the content runtime's ref state, so a page restored from the back/forward cache does not accept its old refs again. Run an element operation only when the ref epoch matches the target's own epoch (epochs are unique across tabs, so another tab's ref never matches) and the content runtime resolves the ref. Ordinary navigation retains the target tab ID.
 
-The agent UI tracks target ownership as `off`, `target`, or `operating`. It stores `operatingTabId` and a unique operation token in `chrome.storage.session`; only a command that has begun execution from the page-operation queue becomes operating. In `finally`, only a matching token clears the state, so stale cleanup cannot erase newer state. At startup, the content runtime queries the background for state and restores the title prefix after navigation. This uses internal extension messages and does not change the extension protocol or MCP results.
+The agent UI shows a tab as `off`, `target`, or `operating`. `chrome.storage.session` holds one `operating:<tabId>` key while a command that left the queue runs in the tab, and one `inUse:<tabId>` time for a tab an operation named. A tab is shown as `target` when it is the target or was named within 5 minutes; an alarm takes the mark off afterwards. Keys per tab let operations in several tabs start and end independently, and one tab has one operation at a time, so no stale cleanup can clear a newer state. At startup the service worker clears leftover `operating:` keys, and the content runtime queries the background for state and restores the title prefix after navigation. This uses internal extension messages and does not change the extension protocol or MCP results.
 
 The content runtime retains the latest page title as the logical title and applies
 target/operating prefixes to the Chrome tab. A versioned DOM marker records the logical
@@ -163,7 +176,7 @@ Before an operation that can open a browser-native dialog, enable the Page domai
 observe `Page.javascriptDialogOpening`. If a dialog opens, return a synthetic dominant
 PageState immediately while retaining the exact debugger session and pending command.
 `page.dialogRespond` bypasses the ordinary page-operation FIFO only to answer that
-generation-scoped dialog, then waits for the suspended continuation and returns a fresh
+generation-scoped dialog, found by its ref in whichever tab it is open, then waits for the suspended continuation and returns a fresh
 PageState. A chained dialog receives a new generation. Never detach and reattach while a
 dialog is open, and never expose debugger monitor start/end actions. See
 [Browser dialogs](browser-dialogs.md).
@@ -233,7 +246,7 @@ sequenceDiagram
     participant C as Target tab content runtime
     M->>S: browser_click(element, ref)
     S->>B: page.click(element, ref)
-    B->>C: resolve ref on targetTabId
+    B->>C: resolve ref in the operation's tab
     C->>C: epoch check + Element lookup + role/name check
     C->>C: scroll + hit-test + virtual cursor
     C-->>B: viewport coordinates
@@ -253,7 +266,11 @@ critical work, can skip opportunistic capture under contention, observes externa
 detach, and owns an attachment only within one command. There is no global
 reference-counted attachment. The only cross-command retention is the narrow
 operation-promoted dialog session described above, which remains owned by its original
-browser and target until an exact dialog response or explicit recovery event.
+browser and tab until an exact dialog response or explicit recovery event.
+
+There is one offscreen encoder, so the recorder is a lane of its own: a second recording
+waits for the first to end, also while a browser dialog suspends that one, within the same
+10 seconds as for a tab.
 
 The production pipeline repeatedly captures the exact background target, sends frames to a
 single offscreen document for canvas/MediaRecorder encoding, and downloads a silent WebM

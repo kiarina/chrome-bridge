@@ -273,6 +273,31 @@ done in the embedding app's own repository.
 
 ## Progress
 
-- 2026-12-31: started stage 2 with the extension internals, behavior unchanged
-- 2026-12-31: extension internals done: each operation decides its page once and passes it
-  down, one queue per tab, dialogs and the operating state kept per tab
+Stage 2 is implemented on `main` and unreleased (extension 0.7.0; the server and SDK
+versions change at the release). SPEC, `api.md`, `architecture.md`, and
+`browser-dialogs.md` describe it as built.
+
+Differences from the design above:
+
+- `browser_dialog_respond` also takes `tab_id`. The ref alone still finds the dialog, but
+  without `tab_id` the call waits for the shared target like any other
+- `browser_tab_close` names its tab, so it no longer waits for an exclusive session. If an
+  operation still runs after 10 seconds, the tab is closed anyway
+- `browser_instances` and `browser_tabs` no longer wait for anything
+
+### Left for stage 3
+
+- Raise the server and SDK to 0.7.0 with the SDK's `chrome-bridge-mcp` bound, then
+  `validate_release.py`
+- By hand in branded Chrome with a window, with the unpacked extension (not done yet):
+  - Type, click, and take screenshots in two background tabs from two clients while the
+    person types in a third: nothing is lost, nothing comes to the front
+  - Drag in two tabs at once, and drag in one while typing in the other
+  - Downloads in two tabs at once, also from one site (Chrome may ask about multiple
+    downloads)
+  - A confirm dialog in one tab while the other works, then answer it
+  - The "is debugging this browser" bar: does it flicker or move the page?
+  - The `◉` mark on both tabs, the popup's list, and the marks gone after 5 minutes
+  - The same with DevTools open on one tab
+  - Update from the Store's 0.6.0 while a dialog is open: it can still be recovered
+- Windows

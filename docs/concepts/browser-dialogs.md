@@ -129,7 +129,10 @@ internal observation only if real usage establishes that between-call dialogs ma
   all document refs immediately.
 - The dialog ref includes browser identity, target tab identity, generation, and a
   per-generation dialog ID. A stale ref can never act on a later dialog.
-- While dialog state is current, ordinary page actions fail fast and direct the caller
+- A dialog belongs to its tab. It stops the actions in that tab and, when the tab is the
+  shared target, changing the target; other tabs stay usable, each with its own retained
+  session, marker, and dialog ref.
+- While dialog state is current, ordinary page actions in the tab fail fast and direct the caller
   to `browser_snapshot` and `browser_dialog_respond`. Tab discovery, explicit activation,
   and close remain separate recovery operations.
 - A response waits for the closing event, the suspended input/navigation continuation,
@@ -153,15 +156,16 @@ elapsed-time lease: expiry by detach would lose dialog metadata and strand a des
 `beforeunload` or confirm without a safe default action.
 
 The extension mirrors the retained tab ID and synthetic dialog state into a minimal
-`chrome.storage.local` recovery marker. Session storage is insufficient because an
+`chrome.storage.local` recovery marker (`retainedDialog:<tabId>`; extensions up to 0.6 wrote
+one `retainedDialog`, which is still read). Session storage is insufficient because an
 extensions-page Reload clears it while the native dialog remains open. If external
 detach, worker replacement, or Reload loses the in-memory session,
 `browser_dialog_respond` fails explicitly and the marker prevents ordinary page actions
 from hanging. `browser_snapshot` probes the content runtime for at most 500 ms. While
 the native dialog remains it instructs the user to answer manually or close the target.
 After manual response, the extension reinjects an invalidated content runtime when
-needed, clears the marker, restores the marked target, and returns a fresh document
-snapshot. The recovery attempt remains bounded while the dialog blocks injection.
+needed, clears the marker, restores the marked target if the operation ran on the shared
+target, and returns a fresh document snapshot. The recovery attempt remains bounded while the dialog blocks injection.
 Browser startup clears any marker because a native dialog cannot survive complete
 browser shutdown. Cleanup never silently accepts or dismisses a dialog.
 

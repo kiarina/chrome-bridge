@@ -18,7 +18,7 @@ Chrome Bridge can handle the following data when required by an explicit MCP ope
 - Target-tab image frames and silent WebM output created only for an explicit bounded recording command. The recording is saved under the selected Chrome profile's Downloads directory; Chrome Bridge does not upload it to a developer-operated service.
 - Local file paths supplied by the MCP server for an explicit upload command. Chrome Bridge assigns those files to the file chooser opened on the target page. It does not return the paths in tool results. The target website may receive and process the selected files according to that website's own privacy practices.
 - Target-scoped download progress for an explicit strict-reference download command. The extension returns only the suggested filename, completion state, and byte counts; it does not return or retain the download URL, filesystem path, actual saved name, MIME type, Chrome download ID, or a download from another tab.
-- Extension configuration and identity: a random browser ID, a user-editable browser label, the configured WebSocket endpoint, connection status, target tab state, and snapshot generation state.
+- Extension configuration and identity: a random browser ID, a user-editable browser label, the configured WebSocket endpoint, connection status, target tab state, which tabs operations used in the last minutes, and snapshot generation state.
 
 Chrome Bridge does not use this data for advertising, profiling, credit decisions, or any purpose unrelated to its user-facing browser-control function.
 
