@@ -159,7 +159,7 @@ automatic protocol v2 connection without Reload.
 
 `concurrent-tabs.spec.js` runs two clients in named tabs beside a third on the shared
 target: overlapping work, a dialog in one tab, one busy tab, queued recordings, closing a
-tab, and the in-use marks. Playwright emulates focus in every page it attaches to and
+tab, a discarded tab (with and without a new ID), and the in-use marks. Playwright emulates focus in every page it attaches to and
 disables Chrome's background throttling, so these specs do not show how background tabs
 behave without it (`tasks/background-tab-stalls.md`).
 

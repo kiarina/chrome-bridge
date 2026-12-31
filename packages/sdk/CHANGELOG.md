@@ -10,6 +10,8 @@ here. The format is based on
 
 - Page methods accept `tab_id` as their last argument, and `browser_tab_open` and
   `browser_tab_activate` accept `set_target`. Both need extension 0.7.0.
+- `Tab.previous_ids`, and `tab_id` on snapshots, dialogs, key and wait results: the current
+  ID of the tab a call named, which Chrome may change.
 
 ## [0.6.0] - 2026-10-15
 

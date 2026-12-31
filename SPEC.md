@@ -77,6 +77,14 @@ As a chrome-bridge-specific extension, assign local files to the file chooser op
   the session also wait only for their tab.
 - `browser_tab_close` waits for the operation running in its tab for up to 10 seconds, then
   closes it anyway. An open browser dialog does not delay it.
+- Chrome may give a tab a new ID, for example when it discards a background tab to save
+  memory. The tab stays the same tab: its earlier IDs name it until it is closed, in every
+  tool that takes a `tab_id`, and the shared target moves along. After it is closed every
+  one of its IDs is an error. `browser_tabs` lists the earlier IDs as `previousIds`, and a
+  page result of a call that named its tab carries the current one as `tabId`. The earlier
+  IDs are forgotten when the extension is reloaded.
+- An operation in a discarded tab loads its page again first, so refs from before are
+  stale.
 - A browser dialog blocks only its own tab. The target cannot be changed while the target
   itself has one.
 - `tab_id` and `set_target=false` require extension 0.7.0. With an older one the server
@@ -194,7 +202,7 @@ Protocol v2 adds required `browserId` and `browserLabel` fields to hello. Becaus
 Every `page.*` command also accepts `tabId?: integer` (extension 0.7.0). An error message
 that begins with `Busy: ` means the extension sent nothing to the page.
 
-Tab result fields are `id`, `windowId`, `index`, `active`, `targeted`, `pinned`, `incognito`, `title`, and `url`.
+Tab result fields are `id`, `windowId`, `index`, `active`, `targeted`, `pinned`, `incognito`, `title`, and `url`, and in `tabs.list` also `previousIds` for a tab whose ID Chrome changed.
 
 Each tab result from `tabs.list` includes the additive field `targeted: boolean`. When no target exists, `tabs.open` makes its newly created tab the target; otherwise, and with `setTarget: false`, it preserves the existing target regardless of `active`. `tabs.activate` changes the target, then foregrounds the tab and window. If the target tab closes, do not select an existing replacement automatically. A later `tabs.open` may target its new tab, and `page.navigate` creates a new inactive `about:blank` target before navigating. Other page commands return a clear target-unavailable error. Preserve the target tab ID after navigation, but invalidate the preceding snapshot. If the content runtime is unavailable, such as after navigation to a restricted page, do not change the target; return a content-unavailable error.
 

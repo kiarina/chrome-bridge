@@ -426,7 +426,13 @@ export async function prepareExtensionArtifact(serverUrl) {
   };
 }
 
-export async function launchProfile({ artifactDir, userDataDir, name, viewport }) {
+export async function launchProfile({
+  artifactDir,
+  userDataDir,
+  name,
+  viewport,
+  args = [],
+}) {
   const logs = [];
   let worker;
   const context = await chromium.launchPersistentContext(userDataDir, {
@@ -436,6 +442,7 @@ export async function launchProfile({ artifactDir, userDataDir, name, viewport }
     args: [
       `--disable-extensions-except=${artifactDir}`,
       `--load-extension=${artifactDir}`,
+      ...args,
     ],
   });
   try {

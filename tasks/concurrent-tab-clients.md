@@ -284,6 +284,9 @@ Differences from the design above:
 - `browser_tab_close` names its tab, so it no longer waits for an exclusive session. If an
   operation still runs after 10 seconds, the tab is closed anyway
 - `browser_instances` and `browser_tabs` no longer wait for anything
+- A tab that Chrome discarded, and maybe gave a new ID, stays the same tab (agent,
+  2026-12-31): earlier IDs keep naming it, results tell the current one, and its page is
+  loaded again
 
 ### Checked (2026-12-31)
 
@@ -298,9 +301,6 @@ Differences from the design above:
 
 ### Known limits
 
-- Chrome gives a tab a new ID when it discards it to save memory. A named tab, and the
-  shared target, are then reported as closed. Following `chrome.tabs.onReplaced` would keep
-  them; not decided
 - An operation that timed out for its caller may still finish later, as before. While it
   runs, its tab is busy
 

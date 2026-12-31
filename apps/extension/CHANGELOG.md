@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   operations in different tabs run at the same time. Operations in one tab still run one
   at a time; one that waits more than 10 seconds for its tab fails with nothing sent.
 - Opening and showing a tab can leave the target unchanged.
+- A tab that Chrome discarded to save memory stays usable. An operation loads its page
+  again instead of failing, and when Chrome gave the tab a new ID, the earlier ones still
+  name it and the target follows. `browser_tabs` lists them as `previousIds`, and page
+  results of calls with `tab_id` carry the current ID as `tabId`.
 - The popup lists the tabs that operations named in the last 5 minutes, and their titles
   carry the `◉` mark meanwhile.
 

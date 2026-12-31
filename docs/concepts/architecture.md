@@ -121,6 +121,16 @@ Chrome's `Tab.active` (the tab visible to the user) and the target tab to which 
 
 An operation decides its page once, when it starts: the named tab, or the target at that moment. Everything after works on that page. An operation on the target fails when the target changes under it; one on a named tab fails only when that tab is closed.
 
+Chrome can replace a tab's ID (`chrome.tabs.onReplaced`). Discarding a background tab does
+it when Chrome's `WebContentsDiscard` feature is off; with the feature on, the ID stays
+(both measured with Chromium 158). The extension keeps one `replacedTab:<earlier ID>` key
+per earlier ID in `chrome.storage.session`, always pointing at the current ID, moves the
+target and the in-use time along, and removes the keys when the tab closes. Commands resolve
+the ID they get before anything else, and again when their turn in the tab's queue comes.
+The server does not follow IDs: calls that use different IDs of one tab take different
+server lanes, and the extension's queue puts them in order. A discarded tab has no page to
+attach to, so an operation reloads it first, whichever way its ID went.
+
 To survive service-worker suspend/resume, save `targetTabId`, the extension-wide generation counter, and each tab's current ref epoch in `chrome.storage.session` (one key per tab, `refEpoch:<tabId>`, so clearing one tab never races with storing another). Generation issuance is serialized in the service worker. State need not survive a browser restart; if the stored tab does not exist, clear it at startup. Each `browser_tabs` result returns `targeted` separately from Chrome's `active`.
 
 Clear a tab's ref epoch when a browser-native dialog opens on it, before a navigation operation on it, when `chrome.webNavigation.onCommitted` reports top-frame navigation on it (whether or not it is the target), and when it closes. Target selection keeps every tab's epoch and content ref state, so a tab selected again accepts its refs with no new snapshot. A snapshot taken with no epoch for the target first clears the content runtime's ref state, so a page restored from the back/forward cache does not accept its old refs again. Run an element operation only when the ref epoch matches the target's own epoch (epochs are unique across tabs, so another tab's ref never matches) and the content runtime resolves the ref. Ordinary navigation retains the target tab ID.

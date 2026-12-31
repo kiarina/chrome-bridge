@@ -40,6 +40,7 @@ const IN_USE_ALARM_NAME = "chrome-bridge-tabs-in-use";
 const IN_USE_MS = 5 * 60_000;
 const SNAPSHOT_GENERATION_KEY = "snapshotGeneration";
 const REF_EPOCH_KEY_PREFIX = "refEpoch:";
+const REPLACED_TAB_KEY_PREFIX = "replacedTab:";
 const RETAINED_DIALOG_KEY_PREFIX = "retainedDialog:";
 // One browser-wide marker, as extensions up to 0.6 stored it.
 const LEGACY_RETAINED_DIALOG_KEY = "retainedDialog";
@@ -90,6 +91,7 @@ const sharedLane = new Lane();
 const tabLanes = new LaneMap();
 // Browser dialogs that hold their operation's debugger session, by tab.
 const retainedDialogs = new Map();
+let tabReplacements = Promise.resolve();
 
 async function loadConfig() {
   const stored = await chrome.storage.local.get(["serverUrl"]);
@@ -124,6 +126,7 @@ async function getTargetTabId() {
     await chrome.tabs.get(tabId);
     return tabId;
   } catch {
+    if ((await currentTabId(tabId)) !== tabId) return getTargetTabId();
     await chrome.storage.session.remove([
       TARGET_TAB_KEY,
       refEpochKey(tabId),
@@ -164,7 +167,69 @@ async function ensureNavigationTarget() {
   await setTargetTabId(tab.id);
 }
 
+// Chrome may give a tab a new ID, for example when it discards the tab to save
+// memory (depending on its version). The tab keeps what belongs to it, and its
+// earlier IDs keep naming it until it is closed.
+function replacedTabKey(tabId) {
+  return `${REPLACED_TAB_KEY_PREFIX}${tabId}`;
+}
+
+async function getReplacedTabs() {
+  const stored = await chrome.storage.session.get(null);
+  return Object.entries(stored)
+    .filter(([key]) => key.startsWith(REPLACED_TAB_KEY_PREFIX))
+    .map(([key, tabId]) => ({
+      previousId: Number(key.slice(REPLACED_TAB_KEY_PREFIX.length)),
+      tabId,
+    }));
+}
+
+function handleTabReplaced(tabId, previousId) {
+  const replaced = tabReplacements.then(async () => {
+    const stored = await chrome.storage.session.get([
+      TARGET_TAB_KEY,
+      inUseKey(previousId),
+    ]);
+    const next = { [replacedTabKey(previousId)]: tabId };
+    for (const earlier of await getReplacedTabs()) {
+      if (earlier.tabId === previousId) {
+        next[replacedTabKey(earlier.previousId)] = tabId;
+      }
+    }
+    if (stored[TARGET_TAB_KEY] === previousId) next[TARGET_TAB_KEY] = tabId;
+    if (stored[inUseKey(previousId)]) {
+      next[inUseKey(tabId)] = stored[inUseKey(previousId)];
+    }
+    await chrome.storage.session.set(next);
+    await chrome.storage.session.remove([
+      inUseKey(previousId),
+      operatingKey(previousId),
+      refEpochKey(previousId),
+    ]);
+    await discardRetainedDialog(previousId);
+  });
+  tabReplacements = replaced.catch(() => {});
+  return replaced;
+}
+
+// The ID a tab has now, given any ID it had.
+async function currentTabId(tabId) {
+  await tabReplacements;
+  const key = replacedTabKey(requireTabId(tabId));
+  return (await chrome.storage.session.get(key))[key] ?? tabId;
+}
+
+async function forgetReplacedTab(tabId) {
+  await tabReplacements;
+  await chrome.storage.session.remove(
+    (await getReplacedTabs())
+      .filter((replaced) => replaced.tabId === tabId)
+      .map(({ previousId }) => replacedTabKey(previousId)),
+  );
+}
+
 async function handleTabRemoved(tabId) {
+  await forgetReplacedTab(tabId);
   await clearRefEpoch(tabId);
   await chrome.storage.session.remove([operatingKey(tabId), inUseKey(tabId)]);
   await clearTargetTabIfClosed(tabId);
@@ -345,17 +410,18 @@ async function sharedPage({ ensureTarget = false } = {}) {
   return { tabId, named: false, deadline: Date.now() + TAB_WAIT_MS };
 }
 
-async function namedPage(tabId) {
-  await requireTab(tabId);
+async function namedPage(namedTabId) {
+  const tabId = await currentTabId(namedTabId);
+  await requireTab(tabId, namedTabId);
   return { tabId, named: true, deadline: Date.now() + TAB_WAIT_MS };
 }
 
-async function requireTab(tabId) {
+async function requireTab(tabId, namedTabId = tabId) {
   try {
     await chrome.tabs.get(requireTabId(tabId));
   } catch {
     throw new Error(
-      `Tab ${tabId} does not exist or was closed. Call browser_tabs for the current tabs.`,
+      `Tab ${namedTabId} does not exist or was closed. Call browser_tabs for the current tabs.`,
     );
   }
 }
@@ -379,17 +445,36 @@ async function runPageOperation(
   }
 }
 
-function runInTab(page, operation) {
+// Chrome discards background tabs to save memory. Their page is gone, so it is
+// loaded again, as when the person returns to the tab.
+async function reviveDiscardedTab(tabId) {
+  if (!(await chrome.tabs.get(tabId)).discarded) return;
+  await clearRefEpoch(tabId);
+  await chrome.tabs.reload(tabId);
+  const deadline = Date.now() + NAVIGATION_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.discarded && tab.status === "complete") return;
+    await waitMilliseconds(100);
+  }
+}
+
+async function runInTab(page, operation) {
   const { tabId } = page;
-  return tabLanes.run(tabId, `tab ${tabId}`, page.deadline, async () => {
+  const outcome = await tabLanes.run(tabId, `tab ${tabId}`, page.deadline, async () => {
+    // Replaced while this operation waited: it belongs in the new ID's lane.
+    if ((await currentTabId(tabId)) !== tabId) return null;
     if (await hasRetainedDialog(tabId)) throw new DialogOpenError();
     await beginOperating(page);
     try {
-      return await operation(page);
+      await reviveDiscardedTab(tabId);
+      return { result: await operation(page) };
     } finally {
       await finishOperating(page, !retainedDialogs.has(tabId));
     }
   });
+  if (outcome) return outcome.result;
+  return runInTab({ ...page, tabId: await currentTabId(tabId) }, operation);
 }
 
 class DialogOpenError extends Error {
@@ -794,6 +879,8 @@ async function runDialogAware(page, operation) {
 }
 
 async function respondToBrowserDialog(params) {
+  const tabId =
+    params.tabId === undefined ? undefined : await currentTabId(params.tabId);
   if (retainedDialogs.size === 0) throw new Error("No browser dialog is open");
   if (typeof params.dialogRef !== "string") {
     throw new Error("dialog_ref must be returned by browser_snapshot");
@@ -803,7 +890,7 @@ async function respondToBrowserDialog(params) {
     ? [...retainedDialogs.values()].find(
         ({ page, state }) =>
           state.dialog.ref === params.dialogRef &&
-          (params.tabId === undefined || page.tabId === params.tabId),
+          (tabId === undefined || page.tabId === tabId),
       )
     : undefined;
   if (!held) throw new Error(`Stale browser dialog ref: ${params.dialogRef}`);
@@ -2344,7 +2431,7 @@ async function handleMessage(rawMessage, source) {
     return;
   }
   try {
-    const result = await executeCommand(type, params);
+    const result = await withTabId(await executeCommand(type, params), type, params);
     sendResponse({ id, ok: true, result });
   } catch (error) {
     sendResponse({
@@ -2396,13 +2483,34 @@ function runRecordedPageOperation(params, operation, options) {
   );
 }
 
+// A page operation that named its tab says which tab it acted on: its current ID.
+async function withTabId(result, type, params) {
+  if (!type.startsWith("page.") || params.tabId === undefined) return result;
+  if (typeof result !== "object" || Array.isArray(result)) return result;
+  const tabId = await currentTabId(params.tabId);
+  if (result.operation && result.recording) {
+    return { ...result, operation: { ...result.operation, tabId } };
+  }
+  if (result.download && !("generation" in result)) {
+    return { ...result, snapshot: { ...result.snapshot, tabId } };
+  }
+  return type === "page.recordVideo" ? result : { ...result, tabId };
+}
+
 async function executeCommand(type, params) {
   switch (type) {
     case "tabs.list": {
       const targetTabId = await getTargetTabId();
-      return (await chrome.tabs.query({})).map((tab) =>
-        summarizeTab(tab, tab.id === targetTabId),
-      );
+      const replaced = await getReplacedTabs();
+      return (await chrome.tabs.query({})).map((tab) => {
+        const previousIds = replaced
+          .filter(({ tabId }) => tabId === tab.id)
+          .map(({ previousId }) => previousId);
+        return {
+          ...summarizeTab(tab, tab.id === targetTabId),
+          ...(previousIds.length ? { previousIds } : {}),
+        };
+      });
     }
     case "tabs.open": {
       const tab = await chrome.tabs.create({
@@ -2414,7 +2522,7 @@ async function executeCommand(type, params) {
       return summarizeTab(targetedTab || tab, targetedTab !== null);
     }
     case "tabs.close": {
-      const tab = await chrome.tabs.get(requireTabId(params.tabId));
+      const tab = await chrome.tabs.get(await currentTabId(params.tabId));
       const close = async () => {
         await chrome.tabs.remove(tab.id);
         await clearTargetTabIfClosed(tab.id);
@@ -2436,7 +2544,7 @@ async function executeCommand(type, params) {
           "A browser dialog is open. Respond to it or close its target tab before selecting another target.",
         );
       }
-      const tab = await setTargetTabId(params.tabId);
+      const tab = await setTargetTabId(await currentTabId(params.tabId));
       return summarizeTab(tab, true);
     }
     case "tabs.activate": {
@@ -2446,10 +2554,9 @@ async function executeCommand(type, params) {
           "A browser dialog is open. Respond to it or close its target tab before activating another target.",
         );
       }
-      if (setTarget) await setTargetTabId(params.tabId);
-      const tab = await chrome.tabs.update(requireTabId(params.tabId), {
-        active: true,
-      });
+      const tabId = await currentTabId(params.tabId);
+      if (setTarget) await setTargetTabId(tabId);
+      const tab = await chrome.tabs.update(tabId, { active: true });
       if (typeof tab.windowId === "number") {
         await chrome.windows.update(tab.windowId, { focused: true });
       }
@@ -2459,8 +2566,8 @@ async function executeCommand(type, params) {
       const dialogTabId = async () =>
         params.tabId === undefined
           ? sharedDialogTabId()
-          : (await hasRetainedDialog(params.tabId))
-            ? params.tabId
+          : (await hasRetainedDialog(await currentTabId(params.tabId)))
+            ? currentTabId(params.tabId)
             : null;
       const open = await dialogTabId();
       if (open !== null) return retainedDialogState(open);
@@ -2621,6 +2728,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   void connect();
 });
 chrome.tabs.onRemoved.addListener((tabId) => void handleTabRemoved(tabId));
+chrome.tabs.onReplaced.addListener(
+  (tabId, previousId) => void handleTabReplaced(tabId, previousId),
+);
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== "chrome-bridge.ui.getState") return false;
   const tabId = sender.tab?.id;

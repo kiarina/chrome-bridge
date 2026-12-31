@@ -61,7 +61,7 @@ DIALOG = {
 # What the fake extension answers to each command: a result, ("error", message), or
 # ("bad", result) for a malformed result the server must reject.
 ANSWERS: dict[str, Any] = {
-    "tabs.list": [TAB],
+    "tabs.list": [{**TAB, "previousIds": [1]}],
     "tabs.open": TAB,
     "tabs.close": {"closed": True, "tabId": 2},
     "tabs.select": TAB,
@@ -188,6 +188,15 @@ async def fake_extension(
             if message["type"] == "page.wait" and params.get("time") == 1.5:
                 await asyncio.sleep(1.5)
                 answer = {"waited": True, "time": 1.5}
+            if params.get("tabId") == 5 and isinstance(answer, dict):
+                # What extension 0.7 adds: the tab's current ID.
+                if "download" in answer:
+                    answer = {
+                        **answer,
+                        "snapshot": {**answer["snapshot"], "tabId": 6},
+                    }
+                else:
+                    answer = {**answer, "tabId": 6}
             if params.get("tabId") == 9:
                 answer = ("error", "Busy: tab 9 is in use by another operation.")
             if isinstance(answer, tuple) and answer[0] == "error":

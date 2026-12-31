@@ -632,3 +632,24 @@ async def test_tab_id_and_set_target_are_sent_only_when_given(
             assert "tab_id" not in arguments(), operation.__name__
             await operation(*positional, tab_id=7)
             assert arguments()["tab_id"] == 7, operation.__name__
+
+
+def test_results_carry_the_current_tab_id_when_the_call_named_one() -> None:
+    page = {"generation": 1, "url": "u", "title": "t", "snapshot": "s"}
+    assert Snapshot._from_result(page).tab_id is None
+    assert Snapshot._from_result({**page, "tabId": 8}).tab_id == 8
+    assert KeyPress._from_result({"pressed": True, "key": "a", "tabId": 8}).tab_id == 8
+    assert WaitResult._from_result({"waited": True, "time": 1, "tabId": 8}).tab_id == 8
+    tab = {
+        "id": 8,
+        "windowId": 1,
+        "index": 0,
+        "active": False,
+        "targeted": False,
+        "pinned": False,
+        "incognito": False,
+        "title": "t",
+        "url": "u",
+    }
+    assert Tab._from_result(tab).previous_ids == ()
+    assert Tab._from_result({**tab, "previousIds": [7]}).previous_ids == (7,)

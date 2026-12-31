@@ -28,7 +28,7 @@ function refFor(snapshot, name) {
 }
 
 // Two clients, each with its own tab, and a third client on the shared target.
-async function withClients(run) {
+async function withClients(run, { args } = {}) {
   const port = await reserveLoopbackPort();
   const server = await startServer({ port });
   const fixture = await startFixtureServer();
@@ -43,6 +43,7 @@ async function withClients(run) {
       userDataDir: artifact.profileDir("tabs"),
       name: "tabs",
       viewport: { width: 1_280, height: 720 },
+      args,
     });
     // Playwright would answer dialogs itself.
     profile.context.on("page", (page) => page.on("dialog", (d) => dialogs.push(d)));
@@ -79,11 +80,12 @@ async function withClients(run) {
       return { call, inTab, page, tabId: tab.id };
     };
     const [a, b] = await Promise.all([user("/a"), user("/b")]);
-    await run({ a, b, dialogs, fixture, profile, shared, target });
+    const { targetId = target.id } =
+      (await run({ a, b, dialogs, fixture, profile, shared, target })) ?? {};
     expect(await active()).toEqual(activeBefore);
     expect(
       (await shared("browser_tabs")).filter((tab) => tab.targeted).map((tab) => tab.id),
-    ).toEqual([target.id]);
+    ).toEqual([targetId]);
   } catch (error) {
     console.log("last calls", JSON.stringify(transcript.slice(-12)));
     throw error;
@@ -394,6 +396,67 @@ test("recordings queue, and closing a tab affects only that tab", async () => {
     await still;
   });
 });
+
+// Chrome discards background tabs to save memory. Whether the tab then gets a new
+// ID depends on a Chrome feature, which Playwright turns off.
+for (const [ids, args] of [
+  ["new IDs", []],
+  ["the same IDs", ["--enable-features=WebContentsDiscard"]],
+]) {
+  test(`a discarded tab stays the same tab (${ids})`, async () => {
+    await withClients(
+      async ({ a, profile, shared, target }) => {
+        const discard = (tabId) =>
+          profile.worker.evaluate(async (id) => (await chrome.tabs.discard(id)).id, tabId);
+        const newIds = ids === "new IDs";
+        const listed = async (tabId) =>
+          (await shared("browser_tabs")).find((tab) => tab.id === tabId);
+
+        const second = await discard(a.tabId);
+        expect(second !== a.tabId).toBe(newIds);
+        expect((await listed(second)).previousIds).toEqual(newIds ? [a.tabId] : undefined);
+        await expect(
+          a.inTab("browser_click", { element: "Update", ref: refFor(a.page, "Update") }),
+        ).rejects.toThrow(/Stale aria-ref/);
+        const page = await a.inTab("browser_snapshot");
+        expect(page).toMatchObject({ url: a.page.url, tabId: second });
+        const clicked = await a.inTab("browser_click", {
+          element: "Update",
+          ref: refFor(page, "Update"),
+        });
+        expect(clicked.snapshot).toContain("Updated A");
+
+        // Again, and every ID it had still names it.
+        const third = await discard(second);
+        expect(new Set((await listed(third)).previousIds)).toEqual(
+          new Set(newIds ? [a.tabId, second] : []),
+        );
+        for (const tabId of [a.tabId, second, third]) {
+          const found = await a.call("browser_snapshot", { tab_id: tabId });
+          expect(found).toMatchObject({ url: a.page.url, tabId: third });
+        }
+
+        // The shared target follows too.
+        const targetId = await discard(target.id);
+        expect((await listed(targetId)).targeted).toBe(true);
+        const shown = await shared("browser_snapshot");
+        expect(shown.url).toContain("/a");
+        expect(shown.tabId).toBeUndefined();
+
+        // A closed tab is closed, whichever ID names it.
+        await a.call("browser_tab_close", { tab_id: a.tabId });
+        expect(await listed(third)).toBeUndefined();
+        for (const tabId of [a.tabId, second, third]) {
+          await expect(a.call("browser_snapshot", { tab_id: tabId })).rejects.toThrow(
+            new RegExp(`Tab ${tabId} does not exist or was closed`),
+          );
+        }
+        return { targetId };
+      },
+      { args },
+    );
+  });
+}
 
 test("a named tab carries the mark until it was unused for a while", async () => {
   await withClients(async ({ a, profile, shared, target }) => {

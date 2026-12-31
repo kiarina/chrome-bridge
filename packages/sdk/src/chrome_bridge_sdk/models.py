@@ -21,6 +21,10 @@ def _optional_string(value: Any) -> str | None:
     return value
 
 
+def _optional_integer(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
 @dataclass(frozen=True, slots=True)
 class BrowserInstance:
     browser_id: str
@@ -53,6 +57,8 @@ class Tab:
     url: str
     targeted: bool
     browser_id: str | None = None
+    # IDs the tab had before Chrome gave it a new one; they still name it.
+    previous_ids: tuple[int, ...] = ()
 
     @classmethod
     def _from_result(cls, value: Any) -> Tab:
@@ -68,6 +74,7 @@ class Tab:
             url=str(item["url"]),
             targeted=bool(item["targeted"]),
             browser_id=_optional_string(item.get("browserId")),
+            previous_ids=tuple(int(tab) for tab in item.get("previousIds", ())),
         )
 
 
@@ -96,6 +103,7 @@ class Snapshot:
     browser_id: str | None = None
     recording: Recording | None = None
     download: Download | None = None
+    tab_id: int | None = None
 
     @classmethod
     def _from_result(cls, value: Any) -> Snapshot:
@@ -116,6 +124,7 @@ class Snapshot:
                 if item.get("download") is not None
                 else None
             ),
+            tab_id=_optional_integer(item.get("tabId")),
         )
 
 
@@ -135,6 +144,7 @@ class BrowserDialogSnapshot:
     title: str
     dialog: BrowserDialog
     browser_id: str | None = None
+    tab_id: int | None = None
 
     @classmethod
     def _from_result(cls, value: Any) -> BrowserDialogSnapshot:
@@ -159,6 +169,7 @@ class BrowserDialogSnapshot:
                 actions=tuple(actions),
             ),
             browser_id=_optional_string(item.get("browserId")),
+            tab_id=_optional_integer(item.get("tabId")),
         )
 
 
@@ -255,6 +266,7 @@ class KeyPress:
     pressed: bool
     key: str
     browser_id: str | None = None
+    tab_id: int | None = None
 
     @classmethod
     def _from_result(cls, value: Any) -> KeyPress:
@@ -263,6 +275,7 @@ class KeyPress:
             pressed=bool(item["pressed"]),
             key=str(item["key"]),
             browser_id=_optional_string(item.get("browserId")),
+            tab_id=_optional_integer(item.get("tabId")),
         )
 
 
@@ -271,6 +284,7 @@ class WaitResult:
     waited: bool
     time: float
     browser_id: str | None = None
+    tab_id: int | None = None
 
     @classmethod
     def _from_result(cls, value: Any) -> WaitResult:
@@ -279,6 +293,7 @@ class WaitResult:
             waited=bool(item["waited"]),
             time=float(item["time"]),
             browser_id=_optional_string(item.get("browserId")),
+            tab_id=_optional_integer(item.get("tabId")),
         )
 
 

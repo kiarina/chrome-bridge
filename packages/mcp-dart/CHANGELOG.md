@@ -13,6 +13,8 @@ server's (`chrome-bridge-mcp`).
   `browser_tab_activate` accept `set_target=false`. Both need extension 0.7.0; with an
   older one the call is refused before anything is sent. Without the new arguments the
   tools work as before.
+- With extension 0.7.0, `browser_tabs` can contain `previousIds`, and page results of calls
+  with `tab_id` contain the tab's current `tabId`.
 
 ### Changed
 
