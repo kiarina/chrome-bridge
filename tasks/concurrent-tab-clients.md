@@ -1,37 +1,270 @@
 # Let several clients work in different tabs of one Chrome at once
 
-## Background
+**State (2026-12-31): design proposed, waiting for kiarina's decisions (below). Nothing is
+implemented.** The premise was checked with a throwaway probe ("What was measured").
 
-Chrome Bridge serves one client at a time per server: page operations act on one
-target tab per browser (no `tab_id`), snapshot generations are extension-wide, and the
-server runs every operation through one process-wide FIFO, with exclusive sessions for
-multi-step work (`docs/concepts/architecture.md` "Shared operation coordination": global
-"because target selection and snapshot generations are shared extension state"). This is
-a design choice, not a CDP limit: `chrome.debugger` can attach to several tabs at once,
-and Claude in Chrome and Codex's Chrome extension give each agent its own tabs and run
-them concurrently. Asked by kiarina on 2026-10-15.
+**Done when:** two clients act in two tabs at the same time with E2E coverage, in both
+servers (`scripts/check_server_conformance.py`), clients that never name a tab behave as
+today, and SPEC and docs are updated.
 
-Refs became per document in extension 0.5.0, and `tasks/refs-across-target-switches.md`
-makes them per tab, which removes one of the shared states.
+## Problem
 
-## Directions to weigh
+Page operations act on one target tab per browser. Several users of one Chrome (agents
+inside one embedding app, or separate MCP clients) therefore share it:
 
-- A target per client session (each session selects its own tab; operations of different
-  sessions run in parallel when their tabs differ), or a `tab_id` on page operations
-- The coordinator per tab instead of global; operations that are global by nature
-  (downloads, recordings, tab open/close bookkeeping) keep a global lane
-- The extension's page-operation queue per tab; focus emulation and input are per
-  debugger target already, but the agent UI ("operating" indicator, virtual cursor) and
-  the stored `targetTabId`/`operatingTabId` assume one tab
-- Compatibility: MCP clients that rely on the shared target today
+- User A selects tab 1, user B selects tab 2, and A's next key press, navigation or
+  screenshot goes to tab 2. Refs are safe (a ref is refused outside its own tab), but
+  operations without a ref are not
+- Everything runs one at a time. One user's 10 s wait stops everyone, and an exclusive
+  session stops all other clients for as long as it is held
 
-## Done when
+## Proposal
 
-A design agreed with kiarina; then two clients act in two tabs at the same time with E2E
-coverage, in both servers (`scripts/check_server_conformance.py`), with SPEC and docs
-updated. Only worth it when a real use needs it (for example Spirits Garden's brain and
-workers sharing one Chrome through Chrome Bridge).
+**Every page operation takes an optional `tab_id`. Without it, the operation goes to the
+shared target exactly as today. With it, the operation acts on that tab and neither reads
+nor changes the shared target.** Operations on different tabs run at the same time;
+operations on one tab run one after another.
 
-## State
+```text
+tab = browser_tab_open(url="https://example.test/", active=false, set_target=false)
+browser_snapshot(tab_id=tab.id)
+browser_click(tab_id=tab.id, element="Save", ref="s12e7")
+browser_press_key(tab_id=tab.id, key="Enter")
+```
 
-Waiting for kiarina's decision on whether and when.
+Details:
+
+- `tab_id` is added to the 17 page tools. `browser_dialog_respond` does not need it: a
+  dialog ref is already unique in the browser
+- A ref of another tab is refused as stale, as now. A closed or unknown `tab_id` is an
+  error; it never falls back to the target, and `browser_navigate` with a `tab_id` never
+  creates a tab
+- `browser_tab_open` and `browser_tab_activate` get `set_target` (default `true`, as
+  today). With `false` they leave the shared target alone. Without this, the first tab a
+  `tab_id` client opens would become the target, and a client that names no tab would
+  navigate it away
+
+### Why not a target per client
+
+MCP is served statelessly, so the server has no client identity to hang a target on. It
+would need an identity, its lifetime and its cleanup, and one embedding app with several
+agents would still be one client. `tab_id` needs no state in the server, follows the same
+rule as `browser_id` (named per call, no server-side selection), and shows in the call
+where it goes. A caller that wants "my last tab" can remember it (see "Embedding app").
+
+## What can run in parallel
+
+The limit is not `chrome.debugger`. Three things in our code serialize everything: the
+server's process-wide FIFO, the extension's single `pageOperationQueue`, and the checks
+that the global target did not change (`requireUnchangedTarget`, about 30 places).
+
+| Operation | Parallel across tabs | Note |
+| --- | --- | --- |
+| Snapshot, click, hover, type, select, key, navigate, back/forward, wait, wait-for, screenshot, console, upload, download | yes | |
+| Drag | yes in the probe | Headless only. Check with a window before release; if it fails, one drag at a time |
+| Recording (`browser_record_video`, `video_filename`) | **one per browser** | There is one offscreen encoder, and starting a second recording resets the first. Others may work in their tabs meanwhile |
+| Changing the shared target | one at a time | Also open/navigate when they adopt a target |
+| Showing a tab (`browser_tab_activate`) | one at a time, last one wins | Chrome has one foreground for the person |
+| List, open, close | yes | Close waits for a running operation on its tab, but not for an open dialog |
+
+Outside our control and still shared: the clipboard, the Downloads folder, permission
+prompts, and logins and cookies of the profile.
+
+## Two users in one tab
+
+Allowed, in arrival order, one operation at a time (Chrome refuses a second debugger
+attachment to a tab, so this is also a technical need). An operation is never split, but
+another user's operation may fall between two of yours:
+
+- An operation with a ref is safe: it acts on that element or is refused as stale
+- A key press goes to whatever has focus by then, and a navigation replaces the page for
+  both. Chrome Bridge does not prevent this, as it does not when the person uses the tab
+
+If a tab stays busy for 10 seconds (a long download, for example), the waiting operation
+fails as `busy` with nothing sent. This limit is needed: today a command's 15 s timeout
+starts when it is sent, so an operation queued in the extension could time out for the
+caller and still run afterwards.
+
+## Exclusive sessions
+
+An exclusive session (Direct API, SDK) today stops every other client. Proposed: **it
+holds the shared target, not the whole Chrome.**
+
+- Calls that name no tab wait for the session, as today
+- Calls with a `tab_id` run beside it, from any client
+- Calls inside the session with a `tab_id` run in that tab's lane, so one session can also
+  work in several tabs at once
+
+What a session user loses: another client that explicitly names the session's own tab can
+now act in it. No current client does that, because page operations cannot name a tab today. If it
+becomes a real problem, a session could reserve tabs; that is left out for now.
+
+## Changes per component
+
+### Extension (0.7.0)
+
+- Optional `tabId` on the page commands and `setTarget` on `tabs.open` / `tabs.activate`,
+  in the canonical protocol schema
+- Resolve the tab once at the start of an operation and pass it down. An operation without
+  `tabId` keeps the "target did not change" checks; one with `tabId` checks only that its
+  tab still exists
+- One queue per tab instead of one for the browser. An operation on the shared target
+  joins the queue of the tab that is the target when it starts
+- Per tab instead of single: the operating token, and the retained dialog with its
+  recovery marker. A dialog then blocks only its own tab. Selecting another target stays
+  refused while the *target* has a dialog, as today. Read an old single marker once, so an
+  update during an open dialog recovers
+- A queue for recordings
+- Title marks: `● ` while an operation runs, on any tab. `◉ ` on the target, as today, and
+  on a tab used by `tab_id` until 5 minutes without an operation, so the person can see
+  which tabs are in use. The popup lists them
+
+### Python and Dart servers, SDK (0.7.0)
+
+- `tab_id` and `set_target` on the tools; the Dart contract is regenerated from Python
+- The coordinator gets lanes: the shared lane (today's FIFO and sessions) and one lane per
+  browser and `tab_id`. If a named tab happens to be the target, the extension's queue for
+  that tab puts the two in order
+- The SDK gets the same optional arguments. The Dart API gains nothing new: `server.call`
+  with a `tab_id` needs no session
+
+### Embedding app
+
+Checked against an app that embeds the Dart server and serves several agents through one
+session. **Remembering each agent's last tab works**, because every request already carries
+the agent's identity where the browser calls are made:
+
+- Keep `(agent, browser) -> tab` in memory. Opening or selecting sets it, closing or a
+  "tab is gone" error clears it, and page calls add it as `tab_id`
+- No remembered tab: navigate opens a background tab and remembers it; other operations
+  say to open or select a tab. After a restart the agent selects again
+- Stop taking the exclusive session. Agents stop waiting for each other and for other
+  clients, and other clients no longer wait for the app's 90 s idle release
+- The tab list's `targeted` should mean "this agent's tab"
+- Not covered: one agent doing two things at once still shares its own last tab. An
+  explicit tab argument in the app's own tools would solve that later
+
+**The wrong-tab problem can be fixed before any of this, with the extension that is
+already published.** The app sends "select my tab" and the operation as one unit, one unit
+at a time, inside its session. Refs survive target switches since extension 0.6.0, so
+nothing is lost. In the probe the extra select took 4–13 ms. It does not give
+parallelism: one agent's wait still holds the others, and an open dialog blocks everyone.
+The same code is the fallback while a browser still has an older extension.
+
+## Version differences
+
+| Server | Extension | Without `tab_id` | With `tab_id` |
+| --- | --- | --- | --- |
+| new | new | as today | parallel |
+| new | old (0.6) | as today, same messages | The server refuses with "requires extension 0.7.0", nothing sent |
+| old (0.6) | new | as today, same messages | **Silently ignored: it acts on the shared target** |
+
+- The last case is dangerous and cannot be fixed in servers already released: both ignore
+  unknown arguments. A client that adds `tab_id` in code must first see it in the tool's
+  schema (`/api/v1/tools`, `tools/list`). A model that reads the tool list does this
+  naturally, the SDK only accepts a server of its own minor version, and an embedding app
+  ships its own server
+- The old extension also rejects the new field by itself (its schema allows no extra
+  fields), so the server check is for a clear message
+- The protocol version does not change: the fields are optional and gated by the extension
+  version, like the tools added in 0.3 and 0.4
+
+## Existing MCP clients
+
+Nothing changes for a client that sends no `tab_id`: same arguments, results, target and
+order. Two differences are visible:
+
+- Another client may be working in other tabs at the same time
+- The tool list grows by one optional argument per page tool, which costs a model some
+  tokens. The server instructions gain one sentence on when to use it
+
+## Chrome Web Store
+
+The extension changes, so a new version must be submitted for review. **No new permission
+is needed**: `debugger`, `tabs` and the host permissions already cover any tab. The
+listing and the `debugger` and `tabs` justifications say "the selected target" and need a
+small wording change. The updates 0.5.0 and 0.6.0 were both published on the day of
+submission; that is no promise for the next one.
+
+## Stages
+
+1. **Embedding app, no change here:** pair select and operation. Stops the wrong-tab
+   operations now
+2. **Extension and both servers together** (they share the schema): the tab passed through
+   operations, per-tab queues and dialogs, lanes, version check, conformance, SDK. Split
+   into commits in this order: extension internals with unchanged behavior, then `tabId`,
+   then the server lanes
+3. **Docs and release:** SPEC, `api.md`, `architecture.md`, `browser-dialogs.md`,
+   changelogs. Submit the extension first (it is safe with old servers), then publish the
+   servers and SDK
+4. **Embedding app:** use `tab_id`, drop the session, keep stage 1 as the fallback for
+   older extensions
+
+## How to verify
+
+- Unit: lanes (different tabs overlap, one tab keeps order, shared lane and session as
+  before, `busy` after the limit with nothing sent), version check, dialog state per tab
+- Conformance: two overlapping `tab_id` calls and a held session, on both servers
+- E2E, two MCP clients, each server:
+  - A 3 s wait in tab 1 does not delay a click in tab 2. Must fail when the lanes are
+    turned off
+  - Interleaved typing, keys, navigation and screenshots land only in their own tab, and
+    the shared target and the active tab never change
+  - A dialog in tab 1 does not stop tab 2, and each dialog is answered by its own ref
+  - Two recordings queue and both files are complete
+  - Two clients in one tab: nothing is mixed inside an operation, and a stale ref is
+    refused after the other one navigates
+  - A tab closed during an operation affects only that operation
+  - The existing specs pass unchanged; they are the check that nothing broke
+- Compatibility: new server with the released 0.6.0 extension, and the released server
+  with the new extension
+- Playwright emulates focus on the pages it attaches to, so also run a small check in a
+  browser that Playwright does not attach to (as the probe did)
+- By hand in branded Chrome with a window: drag in two tabs, downloads in two tabs,
+  Chrome's "is debugging this browser" bar, and typing by the person during an operation
+- `tasks/e2e-flakes.md` first, or at least a baseline of its failure rate, so new failures
+  can be told apart
+
+## What was measured (2026-12-31)
+
+Bundled Chromium 158, headless, a temporary profile, the 0.6.0 extension's own debugger
+code called directly for several tabs, no automation client attached to the pages. Two
+tabs shared an origin, one was on another host.
+
+| Check | Result |
+| --- | --- |
+| Type and press keys in 3 background tabs at once, 12 rounds | Input overlapped in every round; all 36 texts correct, all events trusted, every page saw itself focused |
+| Same work, one tab after another and at once, 8 alternating rounds | Median 891 ms and 307 ms |
+| Screenshots of 3 tabs at once, 5 rounds | Always the right page |
+| Drag in 3 tabs at once, and drag in one while typing in two, 4 rounds each | All completed |
+| File choosers and downloads in 3 tabs at once | Each reported to its own tab |
+| Confirm dialog open in one tab, typing in the others | Both worked, same origin included |
+| Two attachments to one tab | Refused by Chrome |
+| Recording one tab while typing in two others | 21 frames, none dropped |
+| Two recordings at once | **Both failed** |
+| Active tab | Never changed |
+
+Through the released server path (0.6.0 server and extension):
+
+| Check | Result |
+| --- | --- |
+| Tab list from client B during a 3 s wait by client A | Waited 2.8 s |
+| Key press with an unknown `tab_id` argument | Accepted, and `tab_id` ignored |
+| New fields given to the 0.6.0 extension's schema check | Rejected |
+| Two users typing in two tabs through one session | All keys of both users went to one tab |
+| The same with select and operation paired | Every key and text in the right tab |
+
+Not checked: a browser with a window, branded Chrome, Windows, more than 3 tabs, sites
+with heavy pages, and the proposed code itself.
+
+## Decisions for kiarina
+
+1. **Optional `tab_id`, or a target per client?** Recommended: `tab_id`
+2. **Does an exclusive session stop `tab_id` calls?** Recommended: no. Otherwise one
+   session still stops everyone, which is the problem to solve
+3. **Start with stage 1 in the embedding app?** Recommended: yes. It needs no release here
+   and fixes the wrong-tab operations; parallelism follows with stage 2
+4. **Mark tabs used by `tab_id` in their title for 5 minutes?** Recommended: yes, so the
+   person sees which tabs are in use. The alternative is a mark only while an operation runs
+
+Submitting to the Store and publishing the packages need a separate go-ahead at stage 3.
