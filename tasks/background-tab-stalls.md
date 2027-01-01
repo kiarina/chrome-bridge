@@ -30,6 +30,8 @@ does not change, and are fixed.
 
 ## Next
 
+- Check whether Chrome's own memory saver discards a tab while an operation runs in it. An
+  explicit `chrome.tabs.discard` leaves the tab busy until it is closed
 - On Windows, a recording of a background tab gets 1 to 6 frames per second, also with 0.6.0
   (macOS: 11). Try the changing pixel that screenshots use, or focus emulation while
   recording, and check that neither shows in the video nor changes the page

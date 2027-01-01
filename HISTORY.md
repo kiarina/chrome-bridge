@@ -1,5 +1,36 @@
 # History
 
+## 2027-01-01
+
+### v0.7.0 released (extension 0.7.0, server and SDK)
+
+- Several clients can work in different tabs of one Chrome at once: page tools take an
+  optional `tab_id`, and opening or showing a tab can leave the shared target alone. Each
+  tab has its own queue, dialog, and in-use mark. An exclusive session holds the shared
+  target only. SPEC and `docs/concepts/` describe it; the full design, its measurements, and
+  the review are in `tasks/concurrent-tab-clients.md` at tag `v0.7.0`.
+- Released with it: a discarded tab stays the same tab, also when Chrome gives it a new ID;
+  screenshots of still background pages no longer stay unanswered (often on Windows, with
+  0.6.0 too); an operation its caller gave up on while it waited never runs; a server
+  restart no longer fails the next server's operations.
+- Decided by kiarina on 2026-12-31: the optional `tab_id`, that two users in one tab are not
+  refused, and the release. Decided by the agent: a session does not stop named calls, the
+  mark stays for 5 minutes, and a renumbered tab is followed.
+- Checked before the release, on macOS and Windows development machines: E2E 26 of 26 with
+  the Python and the Dart server, conformance over 128 equal steps, the released 0.6.0
+  extension and server against the new ones, and every step of `windowed-check.mjs` in
+  branded Chrome 159 with a window. Three clients in three tabs took 9.9 s for what took
+  29.9 s one after another (background throttling off). kiarina typed in the front tab with
+  the Japanese input method while two agents worked 16 and 15 rounds: no failure, and the
+  converted text was kept.
+- kiarina saved the new `debugger`, `storage` and `tabs` justifications in the Store
+  dashboard. Permissions are unchanged. Tag `v0.7.0` (`0066926`, release workflow
+  `53062345396`) passed all four jobs: GitHub Release with six assets, whose checksums equal
+  the local build; PyPI has `chrome-bridge-mcp` and `chrome-bridge-sdk` 0.7.0; the Store has
+  0.7.0 in `PENDING_REVIEW` (`waiting/chrome-web-store-v0.7.0-review.md`).
+- Closed `tasks/concurrent-tab-clients.md`. Slow or sparse work in background tabs stays in
+  `tasks/background-tab-stalls.md`.
+
 ## 2026-12-31
 
 ### Extension 0.6.0 is published

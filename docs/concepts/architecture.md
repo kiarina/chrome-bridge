@@ -63,6 +63,21 @@ while an older server's command still runs would not know the ID and close the c
 A connected extension older than 0.7.0 has one queue and no named tabs: the server refuses
 `tab_id` and `set_target=false`, and `browser_tab_close` stays in the shared lane.
 
+Known limits, left on purpose:
+
+- After the extension reconnects, the server does not know that an operation of the
+  connection before may still use the shared target's tab. A shared call can then wait up to
+  10 seconds within its normal 15, time out, and still run. Always allowing 25 seconds would
+  make every client wait longer for a page that hangs.
+- Closing a tab leaves the shared order as soon as one call named the tab since it was last
+  selected, whoever the caller was. Otherwise a client in its own tab would wait for everyone
+  else's operations to close it.
+- An operation that timed out for its caller while it ran may still finish later. Its tab is
+  busy until then.
+- `browser_navigate` in a discarded tab loads the old page before the new one.
+- A tab that something discards in the middle of an operation, and that keeps its ID, stays
+  busy until it is closed. Seen only with an explicit `chrome.tabs.discard`.
+
 ## Server modules
 
 - `config.py`: environment configuration and safe defaults
