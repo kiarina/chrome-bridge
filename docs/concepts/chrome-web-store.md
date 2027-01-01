@@ -9,7 +9,7 @@ The initial Store release should be **Unlisted**, with deferred publishing when 
 ### Current publication
 
 - Store item ID: `ogmocgobegbjbecakclahodnhhfmccad`
-- Published version: `0.6.0`
+- Published version: `0.7.0`
 - Visibility: Public
 - Initial v0.1.0 publication: 2026-07-21
 - v0.3.0 update approved and manually published: 2026-07-24
@@ -32,11 +32,12 @@ The initial Store release should be **Unlisted**, with deferred publishing when 
   same day (the listing shows 0.6.0, updated 2026-10-15; status run `38835921014` reports
   `publishedState=PUBLISHED` with no pending submission)
 - v0.7.0 update submitted 2027-01-01 by release workflow `53062345396` (tag `v0.7.0`):
-  `PENDING_REVIEW` with `DEFAULT_PUBLISH`, 100%. The `debugger`, `storage` and `tabs`
-  justifications below were saved in the dashboard before; permissions are unchanged
+  `PENDING_REVIEW` with `DEFAULT_PUBLISH`, 100%; approved and automatically published the
+  same day (the update service serves 0.7.0; status run `53075411868` reports
+  `publishedState=PUBLISHED`). The `debugger`, `storage` and `tabs` justifications below were
+  saved in the dashboard before; permissions are unchanged
 - Listing: [Chrome Bridge on Chrome Web Store](https://chromewebstore.google.com/detail/chrome-bridge/ogmocgobegbjbecakclahodnhhfmccad)
-- Current ZIP SHA-256 (0.6.0, published): `716395e9a60ce4675ff78eeabef4374726b649d4a5be584593d69d64e571be9d`
-- Submitted ZIP SHA-256 (0.7.0, in review): `f48bf87ba1f3065ae66b89198e759724810feb7cae4d47b028f67532e1ac2dae`
+- Current ZIP SHA-256 (0.7.0, published): `f48bf87ba1f3065ae66b89198e759724810feb7cae4d47b028f67532e1ac2dae`
 
 The dashboard showed the expected warning that broad host permissions can lengthen
 review, then accepted the submission. It exposed neither the automatic-publishing

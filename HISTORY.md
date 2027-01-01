@@ -2,6 +2,22 @@
 
 ## 2027-01-01
 
+### Extension 0.7.0 is published
+
+- The Store approved and published 0.7.0 on the day of submission. The update service serves
+  0.7.0, and its package has the same files as the released ZIP apart from Chrome's
+  `update_url` and `_metadata`. Status run `53075411868` reports `PUBLISHED`, no warning.
+- Checked that package against the older Dart server embedded in an app (`840095c`, which
+  reports 0.5.1), with no `tab_id`: the E2E specs for existing behavior pass (6 of 6), and the
+  app's own driver, which selects a tab and operates as one unit, works for two users:
+  typing, keys, screenshots, a download, a recording, navigation, dialogs, closing, and a
+  restart of the server. The restart fails with 0.6.0 when an operation was running.
+- One difference for such a server: behind a stuck page, an operation fails after 10 seconds
+  with `Busy: ` instead of timing out after 15. That driver took a timeout as "still
+  running", so it now passes on the busy message instead of its own. Nothing reached another
+  tab.
+- Not checked: that the everyday Chrome has updated, and `tab_id` there.
+
 ### v0.7.0 released (extension 0.7.0, server and SDK)
 
 - Several clients can work in different tabs of one Chrome at once: page tools take an
