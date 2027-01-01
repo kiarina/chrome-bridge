@@ -191,3 +191,8 @@ Complete the following before publication:
 6. Publish `PRIVACY.md` and support information at stable HTTPS URLs, keep the Store
    listing and permission/data declarations aligned with the release, and inspect any
    API warning or rejected status in the Developer Dashboard before retrying.
+   **When a permission justification changed, save it in the dashboard (Privacy tab, as a
+   draft, without submitting) before pushing the tag:** the tag submits the extension
+   without another stop. Only the publisher's own signed-in browser can edit it, so an
+   agent hands over the texts from "Permission justifications" in the
+   [Chrome Web Store guide](../concepts/chrome-web-store.md) and waits.
